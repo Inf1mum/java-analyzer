@@ -195,10 +195,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             continue;
         }
         let is_list_item = content.starts_with("- ") || content == "-";
-        while stack
-            .last()
-            .is_some_and(|(i, _, is_item)| *i > indent || (*i == indent && (!is_list_item || *is_item)))
-        {
+        while stack.last().is_some_and(|(i, _, is_item)| {
+            *i > indent || (*i == indent && (!is_list_item || *is_item))
+        }) {
             stack.pop();
         }
         let parent = stack.last().map(|(_, k, _)| k.clone()).unwrap_or_default();
