@@ -999,7 +999,7 @@ fn body_local_conflict(
         };
         // A local in the body's outermost block is a plain redeclaration
         let definite = scope.kind() == SyntaxKind::BLOCK && range == body_block;
-        if definite || uses.iter().any(|u| rebinds(u)) {
+        if definite || uses.iter().any(rebinds) {
             return Some(name.to_owned());
         }
     }
