@@ -549,13 +549,23 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                         .is_some_and(|f| !f.flags.is_static());
                 if is_component {
                     let component_ty = hir::field_ty(db, *field);
-                    let accessor_ret =
-                        |idx| method_sig(db, MethodId { class: field.class, idx }).ret.clone();
-                    let clash = data.methods_named(new_name).any(|(idx, m)| {
-                        !m.is_constructor
-                            && m.params.is_empty()
-                            && accessor_ret(idx) != component_ty
-                    });
+                    let mut clash = false;
+                    for (idx, m) in data.methods_named(new_name) {
+                        if m.is_constructor || !m.params.is_empty() {
+                            continue;
+                        }
+                        let sig = method_sig(
+                            db,
+                            MethodId {
+                                class: field.class,
+                                idx,
+                            },
+                        );
+                        if sig.ret != component_ty {
+                            clash = true;
+                            break;
+                        }
+                    }
                     if clash {
                         return Err(base_db::tr!(
                             "记录里已经有返回类型不同的空参方法 `{new_name}`，改名后隐式访问器会变成非法声明",
