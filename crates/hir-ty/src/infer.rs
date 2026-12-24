@@ -469,6 +469,11 @@ pub struct CallInfo {
     /// 选中的方法在这次调用里抛出的异常：接收者和推断出的类型实参已经代换进去，
     /// 还没定下来的类型参数原样保留。调用不可用或有歧义、确定不了时为 `None`。
     pub throws: Option<Vec<Ty>>,
+    /// The callee is resolution, not a guess: some candidate applied, no provable
+    /// ambiguity, and the pick was not the first-arity-fit / first-declared fallback
+    /// (see [`Call::tentative`]). Diagnostics that need a definite callee must check
+    /// this, navigation (hover, signature help) is fine with guesses.
+    pub choice_certain: bool,
 }
 
 /// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑

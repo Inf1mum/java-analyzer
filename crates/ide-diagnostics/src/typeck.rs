@@ -7525,6 +7525,17 @@ fn call_resolution_is_certain(
                 .type_of(arg.syntax().text_range())
                 .is_some_and(|ty| !ty.contains_unknown())
         })
+        // Known argument types are not enough when the overload choice itself was a
+        // guess: with lambda / diamond arguments several constructors can pass
+        // applicability (a value-compatible block lambda fits any non-void function
+        // type while its own result type is unknown) or none does, and the pick then
+        // falls back to declaration order — javac resolves a different constructor
+        // there, or rejects the call. An edge like that invents cycles that do not
+        // exist, so only a resolution-backed choice may be followed.
+        && call
+            .arg_list()
+            .and_then(|list| result.call_info(list.syntax().text_range()))
+            .is_some_and(|info| info.choice_certain)
 }
 
 /// JEP 513（JDK 25）：构造器序言（`super(...)` / `this(...)` 之前的语句，以及显式调用的

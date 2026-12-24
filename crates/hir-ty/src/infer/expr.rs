@@ -4339,12 +4339,19 @@ impl InferCtx<'_> {
                 })
             })
             .collect();
+        // A guessed callee (nothing applied, or a declaration-order tie-break) stays
+        // recorded for navigation, but a diagnostic that needs a definite callee must
+        // not treat it as resolved
+        let resolution_certain = resolved
+            .as_ref()
+            .is_some_and(|call| call.applicable && call.ambiguous.is_none() && !call.tentative);
         self.result.calls.insert(
             arg_list.syntax().text_range(),
             CallInfo {
                 chosen: resolved.as_ref().map(|c| c.method),
                 candidates,
                 throws,
+                choice_certain: resolution_certain,
             },
         );
 
