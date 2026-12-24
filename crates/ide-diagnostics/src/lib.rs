@@ -21542,4 +21542,55 @@ class Main {
             "{diags:?}"
         );
     }
+/// A constructor reference pins the enclosing call's own inference variables from
+    /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes
+    /// `X = String` (the `Blank(String)` constructor is the only candidate the function
+    /// type's parameter list can take). Comparing the reference against the still
+    /// unbound `X` reported a false "constructor parameters do not match the functional
+    /// interface" on code javac compiles (real shape: cactoos `Capitalized` with
+    /// `new org.cactoos.func.Flattened<>(IsBlank::new)`). A reference no candidate can
+    /// take is still reported.
+    #[test]
+    fn constructor_ref_constrains_the_target_inference() {
+        let diags = check(
+            r#"
+//- /Main.java
+interface Fn<X, Y> {
+    Y apply(X x) throws Exception;
+}
+
+interface Sc<T> {
+    T value() throws Exception;
+}
+
+class Blank implements Sc<Boolean> {
+    Blank(String s) { }
+    public Boolean value() { return false; }
+}
+
+class Two {
+    Two(int a, int b) { }
+}
+
+class Flat<X, Y> {
+    Flat(Fn<X, Sc<Y>> sclr) { }
+}
+
+class Main {
+    void run() {
+        Object ok = new Flat<>(Blank::new);
+        Object bad = new Flat<>(Two::new);
+        System.out.println(ok);
+        System.out.println(bad);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{diags:?}");
+        assert!(mismatches[0].1.contains("Two::new"), "{diags:?}");
+    }
 }
