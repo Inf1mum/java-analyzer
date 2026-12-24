@@ -6356,6 +6356,88 @@ class C {}
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn unimported_types_in_annotation_values_are_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /pkg/Mode.java
+package pkg;
+public enum Mode { ASYNC }
+//- /pkg/Inner.java
+package pkg;
+public @interface Inner { Mode mode(); }
+//- /pkg/Outer.java
+package pkg;
+public @interface Outer { Inner nested(); }
+//- /use/Main.java
+package use;
+import pkg.Inner;
+import pkg.Outer;
+@interface Map {
+    int code() default 0;
+    Class<?> type() default Object.class;
+}
+class Main {
+    @Outer(nested = @Inner(mode = Mode.ASYNC))
+    @Map(code = Missing.CODE, type = Missing.class)
+    void run() {}
+}
+"#,
+        );
+        let unresolved: Vec<(&str, DiagnosticCode, &str)> = errors
+            .iter()
+            .filter(|(path, _, _)| path == "/use/Main.java")
+            .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Mode"),
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Missing"),
+                ("/use/Main.java", DiagnosticCode::UnresolvedName, "Missing"),
+            ],
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn compiled_generated_sources_in_annotation_values_are_clean() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/app/Map.java
+package app;
+public @interface Map {
+    int code() default 0;
+    Class<?> type() default Object.class;
+}
+//- /app/target/generated-sources/annotations/app/Generated.java
+package app;
+public class Generated {
+    public static final int CODE = 1;
+}
+//- /app/src/main/java/app/Main.java
+package app;
+class Main {
+    @Map(type = Generated.class, code = Generated.CODE)
+    void generated(@Map(type = app.Generated.class) int p) {}
+}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+            ],
+        );
+        let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
+        let diags = diagnostics(&fx.db, main, &DiagnosticsConfig::default());
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
     /// #706：Lombok 往手写的构建器类里补存放设置项的字段。构建器实例方法里不加限定的 `label`
     /// 是构建器自己的可变字段，不是外层类的 final 实例字段（不是 static-context，也不是给 final 赋值）。
     #[test]
