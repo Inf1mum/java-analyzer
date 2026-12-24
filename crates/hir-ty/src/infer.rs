@@ -849,6 +849,11 @@ pub(crate) struct InferCtx<'a> {
     pub(crate) standalone_new: bool,
     /// 当前嵌套在几层"带 lambda 的实参按目标类型重新推断"里
     pub(crate) retarget_depth: u32,
+    /// Inference owners of the call whose argument is being re-inferred against its
+    /// formal (set around `retarget_args`'s method-reference inference): the reference
+    /// may pin these from its own candidates (`new Flat<>(Blank::new)` pins the
+    /// diamond's `X` from the `Blank(String)` constructor)
+    pub(crate) retarget_owners: Option<Vec<hir_def::GenericOwner>>,
     /// Lombok 构造器的实参个数不对。单独放，体推断完才并进结果：推断的过程会看已有的诊断
     pub(crate) lombok_count_mismatches: Vec<InferDiagnostic>,
     result: BodyInference,
@@ -909,6 +914,7 @@ impl<'a> InferCtx<'a> {
             target_uncertain: false,
             call_receiver: CallReceiver::Uncertain,
             lambda_params_certain: false,
+            retarget_owners: None,
             declared_target: false,
             no_target_expr: None,
             standalone_new: false,
