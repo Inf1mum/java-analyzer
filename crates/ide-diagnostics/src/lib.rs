@@ -21542,7 +21542,7 @@ class Main {
             "{diags:?}"
         );
     }
-/// A constructor reference pins the enclosing call's own inference variables from
+    /// A constructor reference pins the enclosing call's own inference variables from
     /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes
     /// `X = String` (the `Blank(String)` constructor is the only candidate the function
     /// type's parameter list can take). Comparing the reference against the still
