@@ -1,8 +1,8 @@
 //! Maven 的 `settings.xml`：本地仓库位置、镜像和 `<activeProfiles>`；以及运行 `mvn` 的方式。
 //!
 //! 和 Maven 一样有两级配置：用户级 `~/.m2/settings.xml`（或显式指定的设置文件，相当于
-//! `mvn -s`）优先，其次是安装目录下的 `conf/settings.xml`（`MAVEN_HOME` / `M2_HOME`，
-//! 或者 `PATH` 上 `mvn` 所在的安装）。
+//! `mvn -s`）优先，其次是安装目录下的 `conf/settings.xml`（显式指定的安装、`MAVEN_HOME` /
+//! `M2_HOME`，或者 `PATH` 上 `mvn` 所在的安装）。
 
 use std::{
     ffi::OsString,
@@ -15,11 +15,13 @@ use serde::Deserialize;
 
 use crate::xml::{self, XmlNode};
 
-/// 显式指定的 Maven 设置：编辑器配置里的 `maven.settings` / `maven.localRepository`，
+/// 显式指定的 Maven 设置：编辑器配置里的 `maven.home` / `maven.settings` 等，
 /// 或者 `java-analyzer.toml` 的 `[maven]` 节。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MavenSetup {
+    /// Maven 的安装目录：运行其中的 `bin/mvn`，优先于 Maven Wrapper 和 `PATH`
+    pub home: Option<PathBuf>,
     /// 代替 `~/.m2/settings.xml` 的用户级 `settings.xml`（相当于 `mvn -s`）
     pub settings: Option<PathBuf>,
     /// 本地仓库的目录（相当于 `-Dmaven.repo.local`），优先于一切自动发现
@@ -32,6 +34,7 @@ impl MavenSetup {
     /// 自己没写的项用 `fallback` 的。
     fn or(&self, fallback: &MavenSetup) -> MavenSetup {
         MavenSetup {
+            home: self.home.clone().or_else(|| fallback.home.clone()),
             settings: self.settings.clone().or_else(|| fallback.settings.clone()),
             local_repository: self
                 .local_repository
@@ -48,12 +51,14 @@ impl MavenSetup {
 
 /// 编辑器配置里的设置。
 static CLIENT_SETUP: RwLock<MavenSetup> = RwLock::new(MavenSetup {
+    home: None,
     settings: None,
     local_repository: None,
     profiles: Vec::new(),
 });
 /// 工作区里 `java-analyzer.toml` 的 `[maven]`，优先于编辑器配置。
 static PROJECT_SETUP: RwLock<MavenSetup> = RwLock::new(MavenSetup {
+    home: None,
     settings: None,
     local_repository: None,
     profiles: Vec::new(),
@@ -87,10 +92,11 @@ struct Environment {
 }
 
 impl Environment {
-    fn current() -> Environment {
+    fn current(explicit: &MavenSetup) -> Environment {
+        let configured = ConfiguredMaven::find(explicit);
         Environment {
             home: dirs::home_dir().unwrap_or_default(),
-            install: maven_installation(),
+            install: configured.map_or_else(maven_installation, |maven| Some(maven.install)),
             maven_opts: std::env::var("MAVEN_OPTS").ok(),
         }
     }
@@ -102,6 +108,32 @@ impl Environment {
             &self.home,
             self.install.as_deref(),
         ))
+    }
+}
+
+/// [`MavenSetup::home`] 指定的安装。
+#[derive(Debug, PartialEq, Eq)]
+struct ConfiguredMaven {
+    mvn: PathBuf,
+    install: PathBuf,
+}
+
+impl ConfiguredMaven {
+    /// 没有指定，或者目录里没有启动脚本时是 `None`：照没有指定的办法找。
+    fn find(setup: &MavenSetup) -> Option<ConfiguredMaven> {
+        // 编辑器里没填的设置可能以空字符串传过来
+        let home = setup
+            .home
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())?;
+        let user_home = dirs::home_dir().unwrap_or_default();
+        let home = PathBuf::from(interpolate(&home.to_string_lossy(), &user_home, None));
+        let Some(mvn) = mvn_in(&home.join("bin"), LAUNCHERS) else {
+            tracing::warn!("指定的 Maven 安装目录里没有 bin/mvn：{}", home.display());
+            return None;
+        };
+        let install = installation_of(&mvn).unwrap_or(home);
+        Some(ConfiguredMaven { mvn, install })
     }
 }
 
@@ -140,7 +172,11 @@ impl ResolvedSetup {
     /// 区分不同设置的键：`mvn` 下载失败的记录按它分开。
     pub fn key(&self) -> String {
         format!(
-            "{}|{}",
+            "{}|{}|{}",
+            explicit_setup()
+                .home
+                .map(|home| home.display().to_string())
+                .unwrap_or_default(),
             self.repo.display(),
             self.settings
                 .as_deref()
@@ -152,7 +188,8 @@ impl ResolvedSetup {
 
 /// 当前生效的 Maven 设置（见 [`local_repository`]）。
 pub(crate) fn resolved_setup() -> ResolvedSetup {
-    resolve(&explicit_setup(), &Environment::current())
+    let explicit = explicit_setup();
+    resolve(&explicit, &Environment::current(&explicit))
 }
 
 /// Maven 本地仓库的位置。依次看：显式指定的本地仓库（`java-analyzer.toml`，其次编辑器配置）、
@@ -204,8 +241,9 @@ fn resolve(explicit: &MavenSetup, env: &Environment) -> ResolvedSetup {
 
 /// 所有存在的 `settings.xml`，用户级在前。
 pub(crate) fn existing_settings_files() -> Vec<PathBuf> {
-    let env = Environment::current();
-    let settings = resolve(&explicit_setup(), &env).settings;
+    let explicit = explicit_setup();
+    let env = Environment::current(&explicit);
+    let settings = resolve(&explicit, &env).settings;
     settings_files(&env.home, settings.as_deref(), env.install.as_deref())
 }
 
@@ -245,8 +283,13 @@ pub(crate) fn settings_profiles(
     args: &[String],
     mvn_dir: Option<&Path>,
 ) -> Result<SettingsProfiles, String> {
+    let client = CLIENT_SETUP.read().map(|s| s.clone()).unwrap_or_default();
+    let setup = crate::configured_maven_setup(root)
+        .unwrap_or_default()
+        .or(&client);
+    let configured = ConfiguredMaven::find(&setup);
     #[cfg(not(test))]
-    let env = Environment::current();
+    let env = Environment::current(&setup);
     #[cfg(test)]
     let env = PROFILE_DIRS.with(|dirs| {
         let (home, install) = dirs.borrow().clone();
@@ -264,16 +307,21 @@ pub(crate) fn settings_profiles(
             std::env::var(name).unwrap_or_default()
         }
     };
-    if maven_wrapper(root).is_some() {
-        return Err("Maven Wrapper 用自己下载的安装，不知道它的全局设置".to_owned());
-    }
-    let mvn = mvn_on_path().into_iter().next().filter(|_| !cfg!(test));
-    let Some(install) = running_installation(mvn.as_deref(), env.install.clone()) else {
-        return Err("找不到 mvn 所在的安装目录，不知道它的全局设置".to_owned());
+    let install = if let Some(maven) = configured {
+        maven.install
+    } else {
+        if maven_wrapper(root).is_some() {
+            return Err("Maven Wrapper 用自己下载的安装，不知道它的全局设置".to_owned());
+        }
+        let mvn = mvn_on_path().into_iter().next().filter(|_| !cfg!(test));
+        let Some(install) = running_installation(mvn.as_deref(), env.install.clone()) else {
+            return Err("找不到 mvn 所在的安装目录，不知道它的全局设置".to_owned());
+        };
+        if is_other_installation(&var("M2_HOME"), &install) {
+            return Err("M2_HOME 指向另一个安装".to_owned());
+        }
+        install
     };
-    if is_other_installation(&var("M2_HOME"), &install) {
-        return Err("M2_HOME 指向另一个安装".to_owned());
-    }
     // Maven 4 的设置文件位置由多层属性文件决定，还有项目级的设置
     if is_maven4(&install) {
         return Err("Maven 4 可能读别的设置文件".to_owned());
@@ -281,10 +329,7 @@ pub(crate) fn settings_profiles(
     if settings_redirected(args, mvn_dir, &env.home, var) {
         return Err("Maven 选项可能换掉设置文件或停用 profile".to_owned());
     }
-    let client = CLIENT_SETUP.read().map(|s| s.clone()).unwrap_or_default();
-    let user = crate::configured_maven_setup(root)
-        .unwrap_or_default()
-        .or(&client)
+    let user = setup
         .settings
         .map(|path| env.expand(&path))
         .filter(|path| path.is_file());
@@ -452,11 +497,10 @@ pub(crate) fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// 在 `dir` 里运行 Maven：优先用上层目录里的 Maven Wrapper，带上 [`ResolvedSetup::cli_args`]。
+/// 在 `dir` 里运行 Maven，带上 [`ResolvedSetup::cli_args`]。依次用：显式指定的安装、上层目录里的
+/// Maven Wrapper、`PATH` 上的 `mvn`。
 pub(crate) fn maven_command(dir: &Path, setup: &ResolvedSetup) -> Command {
-    // Windows 上 `Command` 只会补 `.exe`：批处理文件得写全名
-    let mvn = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
-    let mut command = Command::new(maven_wrapper(dir).unwrap_or_else(|| PathBuf::from(mvn)));
+    let mut command = launcher(ConfiguredMaven::find(&explicit_setup()), dir);
     // 语言服务器的 stdin / stdout 是 LSP 通道：子进程不能继承，Maven 的输出（尤其是失败时的
     // `[ERROR]`）写进 stdout 会把协议流弄坏，读 stdin 会吞掉客户端的消息
     command
@@ -466,6 +510,28 @@ pub(crate) fn maven_command(dir: &Path, setup: &ResolvedSetup) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+fn launcher(configured: Option<ConfiguredMaven>, dir: &Path) -> Command {
+    if let Some(maven) = configured {
+        let mut command = Command::new(maven.mvn);
+        // Maven 3.5 之前的启动脚本优先用 `M2_HOME`，它可能指向另一个安装
+        command.env("M2_HOME", &maven.install);
+        command.env("MAVEN_HOME", &maven.install);
+        return command;
+    }
+    Command::new(maven_wrapper(dir).unwrap_or_else(|| {
+        // Windows 上 `Command` 只会补 `.exe`：批处理文件得写全名
+        let on_path = || {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .find_map(|dir| mvn_in(&dir, LAUNCHERS))
+        };
+        if cfg!(windows) {
+            on_path().unwrap_or_else(|| PathBuf::from("mvn.cmd"))
+        } else {
+            PathBuf::from("mvn")
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -619,6 +685,17 @@ fn maven_installation() -> Option<PathBuf> {
     mvn_on_path().iter().find_map(|exe| installation_of(exe))
 }
 
+/// 能直接运行的启动脚本。Maven 3.3 之前的版本在 Windows 上只有 `mvn.bat`。
+const LAUNCHERS: &[&str] = if cfg!(windows) {
+    &["mvn.cmd", "mvn.bat"]
+} else {
+    &["mvn"]
+};
+
+fn mvn_in(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
+}
+
 /// `PATH` 上的 `mvn`，先找到的在前。
 fn mvn_on_path() -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -628,7 +705,7 @@ fn mvn_on_path() -> Vec<PathBuf> {
         &["mvn"]
     };
     std::env::split_paths(&path)
-        .filter_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+        .filter_map(|dir| mvn_in(&dir, names))
         .collect()
 }
 
@@ -793,6 +870,7 @@ mod tests {
 
         // 指定设置文件：读它的 localRepository，`${maven.home}` 是它所在的安装
         let explicit = MavenSetup {
+            home: None,
             settings: Some(other_settings.clone()),
             local_repository: None,
             profiles: Vec::new(),
@@ -825,6 +903,7 @@ mod tests {
 
         // 显式指定的本地仓库优先于一切
         let both = MavenSetup {
+            home: None,
             settings: Some(other_settings.clone()),
             local_repository: Some(PathBuf::from("${user.home}/repo")),
             profiles: vec!["dev".to_owned(), "!ci".to_owned()],
@@ -836,6 +915,7 @@ mod tests {
 
         // 不存在的设置文件不传给 mvn，仓库照常自动发现
         let missing = MavenSetup {
+            home: None,
             settings: Some(dir.join("nope.xml")),
             local_repository: None,
             profiles: Vec::new(),
@@ -946,13 +1026,54 @@ mod tests {
     }
 
     #[test]
+    fn configured_home_wins_over_the_wrapper() {
+        let dir = std::env::temp_dir().join(format!("ja-maven-home-{}", std::process::id()));
+        let install = dir.join("maven");
+        let write = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "<settings/>").unwrap();
+            path
+        };
+        write(install.join("conf/settings.xml"));
+        let wrapper = write(dir.join(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" }));
+        let setup = |home: &Path| MavenSetup {
+            home: Some(home.to_path_buf()),
+            ..MavenSetup::default()
+        };
+        // 目录里没有启动脚本、没有填：和没有指定一样
+        for home in [install.as_path(), Path::new("")] {
+            let configured = ConfiguredMaven::find(&setup(home));
+            assert_eq!(configured, None);
+            assert_eq!(launcher(configured, &dir).get_program(), wrapper);
+        }
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        for name in LAUNCHERS.iter().rev() {
+            let mvn = write(install.join("bin").join(name));
+            let configured = ConfiguredMaven::find(&setup(&install)).unwrap();
+            assert_eq!(configured.mvn, mvn);
+            assert_eq!(real(&configured.install), real(&install));
+            let expected = configured.install.clone();
+            let command = launcher(Some(configured), &dir);
+            assert_eq!(command.get_program(), mvn);
+            for var in ["M2_HOME", "MAVEN_HOME"] {
+                assert!(command
+                    .get_envs()
+                    .any(|(name, value)| name == var && value == Some(expected.as_os_str())));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn project_setup_overrides_client_setup_per_field() {
         let project = MavenSetup {
+            home: Some(PathBuf::from("/project/maven")),
             settings: None,
             local_repository: Some(PathBuf::from("/project/repo")),
             profiles: Vec::new(),
         };
         let client = MavenSetup {
+            home: Some(PathBuf::from("/client/maven")),
             settings: Some(PathBuf::from("/client/settings.xml")),
             local_repository: Some(PathBuf::from("/client/repo")),
             profiles: vec!["dev".to_owned()],
@@ -960,6 +1081,7 @@ mod tests {
         assert_eq!(
             project.or(&client),
             MavenSetup {
+                home: Some(PathBuf::from("/project/maven")),
                 settings: Some(PathBuf::from("/client/settings.xml")),
                 local_repository: Some(PathBuf::from("/project/repo")),
                 profiles: vec!["dev".to_owned()],

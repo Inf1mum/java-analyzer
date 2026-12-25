@@ -44,6 +44,8 @@ pub const CONFIG_FILE_NAME: &str = "java-analyzer.toml";
 ///
 /// # Maven 的设置文件（相当于 `mvn -s`）和本地仓库；相对路径相对工作区根目录
 /// [maven]
+/// # Maven 的安装目录，运行其中的 bin/mvn
+/// home = "/opt/maven"
 /// settings = "/opt/maven/conf/settings.xml"
 /// local_repository = "/data/m2/repository"
 ///
@@ -523,6 +525,7 @@ fn configured_maven_setup(root: &Path) -> Option<MavenSetup> {
         })
     };
     Some(MavenSetup {
+        home: absolute(setup.home),
         settings: absolute(setup.settings),
         local_repository: absolute(setup.local_repository),
         profiles: setup.profiles,
@@ -1698,6 +1701,7 @@ mod tests {
             dir.join(CONFIG_FILE_NAME),
             r#"
             [maven]
+            home = "tools/maven"
             settings = "build/settings.xml"
             local_repository = "${user.home}/m2"
             profiles = ["dev", "!ci"]
@@ -1707,6 +1711,7 @@ mod tests {
         assert_eq!(
             configured_maven_setup(&dir),
             Some(MavenSetup {
+                home: Some(dir.join("tools/maven")),
                 settings: Some(dir.join("build/settings.xml")),
                 local_repository: Some(PathBuf::from("${user.home}/m2")),
                 profiles: vec!["dev".to_owned(), "!ci".to_owned()],
@@ -1725,6 +1730,7 @@ mod tests {
         assert_eq!(
             configured_maven_setup(&dir),
             Some(MavenSetup {
+                home: None,
                 settings: None,
                 local_repository: Some(PathBuf::from(absolute)),
                 profiles: Vec::new(),

@@ -12,6 +12,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `jdkHome` | Auto-detected | JDK installation directory. See [JDK selection](#jdk-selection). |
 | `encoding` | Unset | Encoding for reading sources of modules whose build declares none (for example `"GBK"`; Java aliases such as `MS936` and `Cp1252` are accepted, spelled as in the build file). Modules with a declared encoding still use it. Explicit UTF-16 (including LE/BE) takes precedence over UTF-8 detection; for other encodings, valid UTF-8 files are still read as UTF-8. For legacy projects stored in an encoding such as GBK; the equivalent of IntelliJ's project encoding. |
 | `maven.useCli` | `true` | Allow Maven to fetch missing artifacts and POMs during import. The importer prefers the wrapper, tries exact coordinates first, and falls back to exporting the reactor's class paths if needed. Modules in the reactor do not require a separate `mvn install`. Failed fetches are remembered for the life of the server. |
+| `maven.home` | Unset | Maven installation directory. Its `bin/mvn` is run, also in projects with a Maven wrapper, and its `conf/settings.xml` is read as the installation's settings file. Unset, or without a `bin/mvn` in it, the wrapper or `mvn` on `PATH` is used. |
 | `maven.localRepository` | Auto-detected | Local Maven repository directory. The lookup order is described below. |
 | `maven.settings` | Unset | Override the user settings file at `~/.m2/settings.xml`. The importer reads the local repository, mirrors and `<activeProfiles>` from this file and passes it to Maven with `-s`. For a settings file under a Maven installation's `conf/`, `${maven.home}` resolves to that installation. |
 | `maven.profiles` | `[]` | Profiles to activate (`"id"`) or deactivate (`"!id"`), like `mvn -P`. Applied after the ones in `.mvn/maven.config`. |
@@ -40,7 +41,7 @@ Changes to `jdkHome`, `encoding`, `maven.*` or `gradle.*` trigger a project reim
 Maven local repository lookup starts with the explicit `maven.localRepository` option, then checks
 `-Dmaven.repo.local` in `MAVEN_OPTS`, `<localRepository>` in the user settings file, and
 `<localRepository>` in the Maven installation's `conf/settings.xml`. The installation is located
-using `MAVEN_HOME`, `M2_HOME` or `mvn` on `PATH`. The fallback is `~/.m2/repository`. Repository
+using `maven.home`, `MAVEN_HOME`, `M2_HOME` or `mvn` on `PATH`. The fallback is `~/.m2/repository`. Repository
 paths can use `${user.home}` and `${env.NAME}`. The importer passes the selected repository to Maven
 with `-Dmaven.repo.local` so downloaded artifacts go to the same place.
 
@@ -48,7 +49,7 @@ Profiles listed in `<activeProfiles>` of the user and installation settings file
 the project's POMs and their parents, as with `-P` in `.mvn/maven.config`; `-P !id` there or `!id`
 in `maven.profiles` turns one off. Each project root uses the `maven.settings` of its own
 `java-analyzer.toml` for this, then the client option, not the file shared by the workspace. The
-installation is that of the first `mvn` on `PATH`, or `MAVEN_HOME` without one. No profile is
+installation is `maven.home`, else that of the first `mvn` on `PATH`, or `MAVEN_HOME` without one. No profile is
 activated this way when that installation isn't known (a Maven wrapper, a version manager's shim, no
 Maven found), when it is Maven 4, which has more ways to choose its settings files, when Maven may
 read other files or turn profiles off (`-s`, `-gs` or `-P=` in `.mvn/maven.config`; `-s`, `-gs` or
@@ -81,6 +82,7 @@ settings for a project.
 home = "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home"
 
 [maven]
+home = "/opt/apache-maven-3.8.4"
 settings = "/opt/apache-maven-3.8.4/conf/settings.xml"
 local_repository = "/opt/apache-maven-3.8.4/repository"
 profiles = ["dev", "!ci"]
@@ -101,7 +103,7 @@ Any `[[module]]` entry selects manual import. A file with just `[jdk]` or `[mave
 build-tool import. With no explicit output paths, runtime lookup uses existing directories such
 as `target/classes`, `build/classes/java/main` or `bin`.
 
-The values in `[maven]` override `maven.settings`, `maven.localRepository` and `maven.profiles` individually. Relative
+The values in `[maven]` override `maven.home`, `maven.settings`, `maven.localRepository` and `maven.profiles` individually. Relative
 paths are resolved against the workspace root. With multiple workspace folders the first one
 with a `[maven]` section supplies the project-level Maven settings.
 

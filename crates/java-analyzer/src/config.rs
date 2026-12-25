@@ -66,6 +66,8 @@ impl Default for CodeLensUserConfig {
 pub struct MavenConfig {
     /// 本地仓库缺件时是否调用 `mvn`
     pub use_cli: bool,
+    /// Maven 的安装目录；不设置时用 Maven Wrapper 或 `PATH` 上的 `mvn`
+    pub home: Option<PathBuf>,
     /// Maven 本地仓库的位置；不设置时按 Maven 的规则从 `settings.xml` 等处找
     pub local_repository: Option<PathBuf>,
     /// 代替 `~/.m2/settings.xml` 的设置文件（相当于 `mvn -s`）
@@ -78,6 +80,7 @@ impl Default for MavenConfig {
     fn default() -> Self {
         MavenConfig {
             use_cli: true,
+            home: None,
             local_repository: None,
             settings: None,
             profiles: Vec::new(),
@@ -379,11 +382,13 @@ impl Config {
                 let reload = user.jdk_home != self.user.jdk_home
                     || user.encoding != self.user.encoding
                     || user.maven.use_cli != self.user.maven.use_cli
+                    || user.maven.home != self.user.maven.home
                     || user.maven.local_repository != self.user.maven.local_repository
                     || user.maven.settings != self.user.maven.settings
                     || user.maven.profiles != self.user.maven.profiles
                     || user.gradle.enabled != self.user.gradle.enabled;
                 project_model::set_maven_setup(project_model::MavenSetup {
+                    home: user.maven.home.clone(),
                     settings: user.maven.settings.clone(),
                     local_repository: user.maven.local_repository.clone(),
                     profiles: user.maven.profiles.clone(),
@@ -464,6 +469,16 @@ mod tests {
         assert!(!c.update(selected));
         assert!(c.update(json!({})), "清空选择也要重新导入");
         assert!(c.user.maven.profiles.is_empty());
+    }
+
+    #[test]
+    fn maven_home_triggers_reload() {
+        let mut c = config(json!({}));
+        let selected = json!({ "maven": { "home": "/opt/maven" } });
+        assert!(c.update(selected.clone()));
+        assert_eq!(c.user.maven.home, Some("/opt/maven".into()));
+        assert!(!c.update(selected));
+        assert!(c.update(json!({ "maven": { "home": null } })));
     }
 
     #[test]

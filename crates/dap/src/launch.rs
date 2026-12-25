@@ -123,6 +123,8 @@ pub fn validate_step_filter(pattern: &str) -> anyhow::Result<()> {
 pub struct ProjectSettings {
     /// JDK 的安装目录（相当于编辑器配置的 `jdkHome`）
     pub jdk_home: Option<PathBuf>,
+    /// Maven 的安装目录（`maven.home`）
+    pub maven_home: Option<PathBuf>,
     /// 代替 `~/.m2/settings.xml` 的 Maven 设置文件（`maven.settings`）
     pub maven_settings: Option<PathBuf>,
     /// Maven 本地仓库的目录（`maven.localRepository`）
@@ -237,6 +239,7 @@ pub fn load_project(
     // 编辑器里没填的设置可能以空字符串传过来
     let given = |path: &Option<PathBuf>| path.clone().filter(|p| !p.as_os_str().is_empty());
     project_model::set_maven_setup(project_model::MavenSetup {
+        home: given(&settings.maven_home),
         settings: given(&settings.maven_settings),
         local_repository: given(&settings.maven_local_repository),
         profiles: settings.maven_profiles.clone(),
@@ -884,7 +887,7 @@ mod tests {
         let args: LaunchArgs = serde_json::from_value(serde_json::json!({
             "type": "java-analyzer", "request": "launch", "name": "x",
             "mainClass": "demo.Main", "vmArgs": "-ea",
-            "jdkHome": "/opt/jdk17", "mavenSettings": "/opt/m2/settings.xml",
+            "jdkHome": "/opt/jdk17", "mavenHome": "/opt/maven", "mavenSettings": "/opt/m2/settings.xml",
             "mavenProfiles": ["dev"],
             "mavenLocalRepository": null,
         }))
@@ -895,6 +898,7 @@ mod tests {
             args.settings,
             ProjectSettings {
                 jdk_home: Some(PathBuf::from("/opt/jdk17")),
+                maven_home: Some(PathBuf::from("/opt/maven")),
                 maven_profiles: vec!["dev".to_owned()],
                 maven_settings: Some(PathBuf::from("/opt/m2/settings.xml")),
                 maven_local_repository: None,
