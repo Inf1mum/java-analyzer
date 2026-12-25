@@ -21793,4 +21793,104 @@ class Main {
         assert_eq!(mismatches.len(), 1, "{diags:?}");
         assert!(mismatches[0].1.contains("Two::new"), "{diags:?}");
     }
+
+    /// A `this(...)` edge whose overload choice is a guess must not become a constructor
+    /// cycle: when every argument is a value-compatible block lambda its result type is
+    /// unknown at resolution time, so several constructors pass applicability (any
+    /// functional-interface parameter "fits") and the pick falls back to declaration
+    /// order — which is the enclosing constructor itself for a first-declared one, and
+    /// that self-edge was reported as a false recursive constructor invocation (real
+    /// shapes from cactoos: `LengthOf`, `CallableOf`, `InputOf`, `PropertiesOf`,
+    /// `Synced`). javac resolves a different constructor there (`LengthLike` to the
+    /// private `Scalar<Long>` one, `CallableLike` past `Runnable` to `Callable<T>`);
+    /// a cycle over certainly-resolved edges still fires (`Genuine`, javac reports it
+    /// on the last-declared constructor of the ring too).
+    #[test]
+    fn constructor_cycle_needs_a_certain_resolution() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.Iterator;
+
+interface Scalar<T> {
+    T value() throws Exception;
+}
+
+interface Func<T> {
+    T call() throws Exception;
+}
+
+class LengthLike {
+    private final Scalar<Long> number;
+    LengthLike(Iterable<?> items) {
+        this(() -> {
+            long size = 0L;
+            for (Iterator<?> it = items.iterator(); it.hasNext(); ) {
+                it.next();
+                ++size;
+            }
+            return size;
+        });
+    }
+    private LengthLike(Scalar<Long> number) { this.number = number; }
+}
+
+class CallableLike<T> {
+    private final Func<T> callable;
+    CallableLike(Scalar<?> scalar) {
+        this(() -> {
+            scalar.toString();
+        });
+    }
+    CallableLike(Runnable runnable) {
+        this(() -> {
+            runnable.run();
+            return null;
+        });
+    }
+    CallableLike(Func<T> clbl) { this.callable = clbl; }
+}
+
+/// `Synced`'s first constructor: the diamond-creation argument's standalone type
+/// (`OfX<Entry<X, Y>>`) fits no candidate, resolution falls back to the first
+/// arity-fitting one — the enclosing constructor itself. javac resolves the
+/// `Iterable` constructor through capture.
+class OfX<T> implements Iterable<T> {
+    OfX(Iterable<T> src) { }
+    @SafeVarargs
+    OfX(T... items) { }
+    public java.util.Iterator<T> iterator() { return java.util.List.<T>of().iterator(); }
+}
+
+class SyncedLike<X, Y> {
+    @SafeVarargs
+    SyncedLike(java.util.Map.Entry<X, Y>... list) {
+        this(new OfX<>(list));
+    }
+    SyncedLike(java.util.Map<X, Y> map) { }
+    SyncedLike(Iterable<java.util.Map.Entry<? extends X, ? extends Y>> entries) { }
+}
+
+class Genuine {
+    Genuine() { this(1); }
+    Genuine(int x) { this(); }
+}
+
+class Main {
+    void run() {
+        Object o = new Object[] { new LengthLike(java.util.List.of(1)),
+            new CallableLike<String>(null), new Genuine(),
+            new SyncedLike<Integer, String>(java.util.Map.entry(1, "a")) };
+        System.out.println(o);
+    }
+}
+"#,
+        );
+        let cycles: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InfiniteRecursion)
+            .collect();
+        assert_eq!(cycles.len(), 1, "{diags:?}");
+        assert_eq!(cycles[0].1, "this", "{diags:?}");
+    }
 }
