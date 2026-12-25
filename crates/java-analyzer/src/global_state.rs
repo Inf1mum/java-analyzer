@@ -22,20 +22,24 @@ use vfs::{ChangeKind, ChangedFile, LoadedFile, Vfs};
 
 use crate::{
     config::Config,
-    handlers,
+    declared_roots, handlers,
     library_files::LibraryFiles,
     library_snapshot, library_usages, lsp_ext, project_classpath,
     proto::{self, Doc},
+    server_capabilities,
     task_pool::{TaskPool, Tier},
+    transport::{ClientId, ClientMap, Inbound},
 };
 
 /// 工作线程送回主线程的结果。
 pub enum Task {
-    Response(Response),
+    Response(ClientId, Response),
     Diagnostics {
         url: Url,
         version: Option<i32>,
         diagnostics: Vec<lsp_types::Diagnostic>,
+        /// 本次诊断要推给哪些客户端（各客户端的 pullDiagnostics 能力可能不同）
+        clients: Vec<ClientId>,
     },
     ProjectLoaded(Box<ProjectLoad>),
     Primed {
@@ -59,6 +63,7 @@ pub enum Task {
     },
     /// `replaceLibraries` 的新类路径在后台建好了
     LibrariesBuilt {
+        client: ClientId,
         id: RequestId,
         /// 发起构建时的 `library_build_generation`：对不上说明被更新的快照或重新导入取代了
         generation: u64,
@@ -78,6 +83,8 @@ pub struct ProjectLoad {
     pub files: Vec<LoadedFile>,
     /// Spring 配置文件
     pub configs: Vec<LoadedFile>,
+    /// 发起这次导入的客户端配置里的源码兜底编码
+    pub fallback_encoding: Option<&'static vfs::Encoding>,
     /// 见 [`vfs::load_lombok_configs`]
     pub lombok_configs: Vec<String>,
 }
@@ -86,6 +93,7 @@ pub struct ProjectLoad {
 pub struct Snapshot {
     pub analysis: Analysis,
     pub config: Arc<Config>,
+    pub lang: base_db::Lang,
     pub vfs: Arc<RwLock<Vfs>>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
@@ -204,11 +212,33 @@ fn stale_paths(
 }
 
 pub struct GlobalState {
-    sender: Sender<Message>,
+    /// 所有客户端：编号 → 发回通道。stdio 模式下 0 号是主连接，daemon 模式下从 1 号起。
+    clients: ClientMap,
+    /// 当前正在处理哪个客户端的消息（后台任务没有当前客户端时为 `None`）
+    current_client: Option<ClientId>,
+    /// 每个客户端自己的配置：来自各自的 `initialize`/`initializationOptions`，可再被
+    /// `didChangeConfiguration` 修改。共享 daemon 时不同窗口的选项互不影响。
+    client_configs: FxHashMap<ClientId, Arc<Config>>,
+    /// 每个客户端的界面语言
+    client_langs: FxHashMap<ClientId, base_db::Lang>,
+    /// 独立 daemon 模式：没有 stdio 主客户端，最后一个客户端断开后延迟退出
+    daemon: bool,
+    /// 引擎/后台任务使用的配置：stdio 模式是主客户端配置，daemon 模式是首个客户端的配置。
+    /// 导入工程需要所有根共用的选项（例如 maven/gradle 开关），后台任务也用它。
+    engine_config: Arc<Config>,
+    /// daemon 中提供 `engine_config` 的客户端；该客户端改配置时同步引擎配置
+    engine_client: Option<ClientId>,
+    /// daemon 空闲多久后退出
+    idle_timeout: Duration,
+    /// daemon 当前空闲截止时间；有客户端在线时为 `None`
+    idle_deadline: Option<Instant>,
+    /// 代码/工作区变化发生在导入进行中时，记下触发重载的客户端配置
+    reload_config: Option<Arc<Config>>,
+    /// 每个客户端各自的请求队列：请求 id 由客户端生成，可能冲突
+    req_queues: FxHashMap<ClientId, lsp_server::ReqQueue<(String, Instant), ResponseHandler>>,
     task_tx: Sender<Task>,
     task_rx: Receiver<Task>,
     pool: TaskPool,
-    req_queue: lsp_server::ReqQueue<(String, Instant), ResponseHandler>,
     host: AnalysisHost,
     vfs: Arc<RwLock<Vfs>>,
     pub(crate) config: Arc<Config>,
@@ -218,6 +248,12 @@ pub struct GlobalState {
     signatures: Arc<RwLock<Signatures>>,
     /// 工作区根目录；可以有多个（多根工作区）
     roots: Vec<PathBuf>,
+    /// 每个客户端声明的根目录：某个根不再被任何客户端引用时卸载它对应的工程
+    client_roots: FxHashMap<ClientId, Vec<PathBuf>>,
+    /// 每个打开的文件由哪些客户端打开：最后一个关闭或断开时才放掉编辑器里的文本
+    open_by: FxHashMap<PathBuf, FxHashSet<ClientId>>,
+    /// 已经从工作区移除、等下一次工程导入完成后清掉的根
+    unload_roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
     /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
     base_project: Arc<ProjectGraph>,
@@ -240,7 +276,8 @@ pub struct GlobalState {
     loading: bool,
     reload_requested: bool,
     priming: bool,
-    shutdown_requested: bool,
+    /// 已经发过 `shutdown` 的客户端：只拒绝它自己的后续请求，不影响其他窗口
+    shutting_down: FxHashSet<ClientId>,
     /// 什么时候发 `java-analyzer/springBeanMarkersChanged`：这之前的修改合并成一次通知
     bean_markers_changed_at: Option<Instant>,
     /// 什么时候发 `java-analyzer/springAopMarkersChanged`：这之前的修改合并成一次通知
@@ -257,8 +294,9 @@ pub struct GlobalState {
     release_replaced_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
-    /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
-    pending_skeletons: Vec<PathBuf>,
+    /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件，以及打开它的客户端
+    /// （初始内容模板/applyEdit 能力按该客户端的配置来）
+    pending_skeletons: Vec<(PathBuf, ClientId)>,
     /// 已经填过初始内容的文件（清空后重新打开不再填）
     skeleton_done: rustc_hash::FxHashSet<PathBuf>,
     /// 排队下载源码包的 jar；一次只下载一个
@@ -266,8 +304,9 @@ pub struct GlobalState {
     downloading_sources: bool,
     /// 客户端用 `java-analyzer/attachSources` 挂上的源码包：jar → 源码包，重新导入工程后再挂上
     attached_sources: FxHashMap<PathBuf, PathBuf>,
-    /// 工程导入期间收到、要等导入完成再处理的请求（结果依赖完整的类路径）
-    deferred_requests: Vec<Request>,
+    /// 工程导入期间收到、要等导入完成再处理的请求（结果依赖完整的类路径）；
+    /// 记录发起它的客户端，shutdown 时只拒绝该客户端自己的延迟请求
+    deferred_requests: Vec<(ClientId, Request)>,
     /// 为 `findUsages` 临时载入数据库的库文件：请求回答之后卸掉
     library_scans: FxHashMap<RequestId, LibraryScan>,
     /// 临时载入的库文件被几个搜索用着
@@ -282,21 +321,33 @@ struct LibraryScan {
 }
 
 impl GlobalState {
-    pub fn new(sender: Sender<Message>, config: Config, roots: Vec<PathBuf>) -> GlobalState {
+    fn empty(config: Arc<Config>, clients: ClientMap) -> GlobalState {
         let (task_tx, task_rx) = unbounded();
         GlobalState {
-            sender,
+            clients,
+            current_client: None,
+            client_configs: FxHashMap::default(),
+            client_langs: FxHashMap::default(),
+            daemon: false,
+            engine_config: config.clone(),
+            engine_client: None,
+            idle_timeout: Duration::ZERO,
+            idle_deadline: None,
+            reload_config: None,
+            req_queues: FxHashMap::default(),
             task_tx,
             task_rx,
             pool: TaskPool::new(),
-            req_queue: lsp_server::ReqQueue::default(),
             host: AnalysisHost::new(),
             vfs: Arc::new(RwLock::new(Vfs::default())),
-            config: Arc::new(config),
+            config,
             libraries: Arc::new(LibraryFiles::new()),
             semantic_tokens: Arc::default(),
             signatures: Arc::default(),
-            roots,
+            roots: Vec::new(),
+            client_roots: FxHashMap::default(),
+            open_by: FxHashMap::default(),
+            unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
             base_project: Arc::new(ProjectGraph::default()),
             library_snapshot: library_snapshot::Snapshot::default(),
@@ -311,7 +362,7 @@ impl GlobalState {
             loading: false,
             reload_requested: false,
             priming: false,
-            shutdown_requested: false,
+            shutting_down: FxHashSet::default(),
             bean_markers_changed_at: None,
             aop_markers_changed_at: None,
             event_markers_changed_at: None,
@@ -331,10 +382,41 @@ impl GlobalState {
         }
     }
 
+    pub fn new(
+        sender: Sender<Message>,
+        config: Config,
+        roots: Vec<PathBuf>,
+        clients: ClientMap,
+    ) -> GlobalState {
+        // 0 号客户端就是当前 stdio 连接本身
+        clients.lock().unwrap().insert(ClientId(0), sender);
+        let config = Arc::new(config);
+        let mut state = Self::empty(config.clone(), clients);
+        state.current_client = Some(ClientId(0));
+        state.engine_client = Some(ClientId(0));
+        state.client_langs.insert(ClientId(0), base_db::lang());
+        state.client_configs.insert(ClientId(0), config);
+        state.client_roots.insert(ClientId(0), roots.clone());
+        state.roots = roots;
+        state
+    }
+
+    /// 独立 daemon：没有任何 stdio 主客户端，等窗口通过 socket 接入。
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn new_daemon(config: Config, clients: ClientMap, idle_timeout: Duration) -> GlobalState {
+        let config = Arc::new(config);
+        let mut state = Self::empty(config, clients);
+        state.daemon = true;
+        state.idle_timeout = idle_timeout;
+        state.idle_deadline = Some(Instant::now() + idle_timeout);
+        state
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             analysis: self.host.analysis(),
             config: self.config.clone(),
+            lang: base_db::lang(),
             vfs: self.vfs.clone(),
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
@@ -342,11 +424,49 @@ impl GlobalState {
         }
     }
 
-    pub fn run(mut self, connection: Connection) -> anyhow::Result<()> {
+    /// 针对某个客户端生成的快照：配置和界面语言都取该客户端自己的。
+    fn snapshot_for(&self, client: ClientId) -> Snapshot {
+        let mut snapshot = self.snapshot();
+        if let Some(config) = self.client_configs.get(&client) {
+            snapshot.config = config.clone();
+        }
+        snapshot.lang = self
+            .client_langs
+            .get(&client)
+            .copied()
+            .unwrap_or_else(base_db::lang);
+        snapshot
+    }
+
+    pub fn run(
+        mut self,
+        connection: Option<Connection>,
+        inbound_rx: Option<Receiver<Inbound>>,
+    ) -> anyhow::Result<()> {
         self.register_watchers();
         self.start_project_load();
+        // 共享模式下才有第 1 个及以后的连接；原模式用一个永不触发的通道占位。
+        let never_rx = crossbeam_channel::never::<Inbound>();
+        let inbound = inbound_rx.as_ref().unwrap_or(&never_rx);
+        // 主连接（第一个窗口的 stdin）断开后，只要还有共享连接就继续服务。
+        let never_msg = crossbeam_channel::never::<Message>();
+        let mut primary_alive = connection.is_some();
 
         loop {
+            if self.daemon {
+                if self.clients.lock().unwrap().is_empty() {
+                    // 最后一个客户端断开后开始空闲倒计时；有新客户端连上会取消
+                    if self.idle_deadline.is_none() {
+                        self.idle_deadline = Some(Instant::now() + self.idle_timeout);
+                    }
+                } else {
+                    self.idle_deadline = None;
+                }
+            }
+            let primary = match (&connection, primary_alive) {
+                (Some(connection), true) => &connection.receiver,
+                _ => &never_msg,
+            };
             let bean_markers_timer = match self.bean_markers_changed_at {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
@@ -375,18 +495,47 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let idle_timer = match self.idle_deadline {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             select! {
-                recv(connection.receiver) -> message => {
-                    let Ok(message) = message else { return Ok(()) };
+                recv(primary) -> message => {
+                    let Ok(message) = message else {
+                        primary_alive = false;
+                        self.remove_client(ClientId(0));
+                        if self.clients.lock().unwrap().is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    };
                     match message {
                         Message::Request(request) => self.on_request(request),
                         Message::Notification(notification) => {
                             if notification.method == lsp_types::notification::Exit::METHOD {
-                                return Ok(());
+                                // 主窗口退出：其他共享窗口还活着就继续服务
+                                primary_alive = false;
+                                self.remove_client(ClientId(0));
+                                if self.clients.lock().unwrap().is_empty() {
+                                    return Ok(());
+                                }
+                                continue;
                             }
                             self.on_notification(notification);
                         }
                         Message::Response(response) => self.on_client_response(response),
+                    }
+                }
+                recv(inbound) -> message => {
+                    if let Ok(inbound) = message {
+                        self.dispatch_inbound(inbound);
+                        if !self.daemon
+                            && !primary_alive
+                            && inbound_rx.is_some()
+                            && self.clients.lock().unwrap().is_empty()
+                        {
+                            return Ok(());
+                        }
                     }
                 }
                 recv(self.task_rx) -> task => {
@@ -396,33 +545,394 @@ impl GlobalState {
                 }
                 recv(bean_markers_timer) -> _ => {
                     self.bean_markers_changed_at = None;
-                    self.notify::<lsp_ext::SpringBeanMarkersChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringBeanMarkersChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_bean_markers_changed,
+                    );
                 }
                 recv(aop_markers_timer) -> _ => {
                     self.aop_markers_changed_at = None;
-                    self.notify::<lsp_ext::SpringAopMarkersChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringAopMarkersChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_aop_markers_changed,
+                    );
                 }
                 recv(event_markers_timer) -> _ => {
                     self.event_markers_changed_at = None;
-                    self.notify::<lsp_ext::SpringEventMarkersChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringEventMarkersChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_event_markers_changed,
+                    );
                 }
                 recv(config_associations_timer) -> _ => {
                     self.config_associations_changed_at = None;
-                    self.notify::<lsp_ext::SpringConfigAssociationsChanged>(serde_json::json!({}));
+                    self.notify_clients_where::<lsp_ext::SpringConfigAssociationsChanged>(
+                        serde_json::json!({}),
+                        |cfg| cfg.spring_config_associations_changed,
+                    );
                 }
                 recv(diagnostic_refresh_timer) -> _ => {
                     self.diagnostic_refresh_at = None;
-                    self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
+                    self.request_clients_where::<lsp_types::request::WorkspaceDiagnosticRefresh>(
+                        (),
+                        |cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh,
+                    );
                 }
                 recv(class_path_refresh_timer) -> _ => {
                     self.class_path_refresh_at = None;
                     self.reload_class_path();
                 }
                 recv(release_replaced_timer) -> _ => self.release_replaced_results(),
+                recv(idle_timer) -> _ => {
+                    if self.clients.lock().unwrap().is_empty() {
+                        tracing::info!(
+                            "daemon 空闲超时（{} ms），退出",
+                            self.idle_timeout.as_millis()
+                        );
+                        return Ok(());
+                    }
+                    self.idle_deadline = None;
+                }
             }
             self.process_changes();
             self.download_wanted_sources();
         }
+    }
+
+    /// 按所有客户端声明的根重算工作区根：返回是否有新增根、以及不再被引用的根。
+    fn sync_roots(&mut self) -> (bool, Vec<PathBuf>) {
+        let mut clients: Vec<ClientId> = self.client_roots.keys().copied().collect();
+        clients.sort();
+        let mut union: Vec<PathBuf> = Vec::new();
+        for client in clients {
+            for root in &self.client_roots[&client] {
+                if !union.contains(root) {
+                    union.push(root.clone());
+                }
+            }
+        }
+        let added = union.iter().any(|root| !self.roots.contains(root));
+        let removed: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .filter(|root| !union.contains(root))
+            .cloned()
+            .collect();
+        self.roots.retain(|root| union.contains(root));
+        for root in union {
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
+        (added, removed)
+    }
+
+    /// 根被移除后先停掉旧监听器，等下一次工程导入完成再清理；免得旧监听器把已移除根下的文件又加回来。
+    fn queue_unload(&mut self, roots: Vec<PathBuf>) {
+        if roots.is_empty() {
+            return;
+        }
+        self.watcher = None;
+        for root in roots {
+            if !self.unload_roots.contains(&root) {
+                self.unload_roots.push(root);
+            }
+        }
+    }
+
+    /// 一个客户端不再打开这个文件；没有别的客户端开着它时，放掉编辑器里的文本，回到磁盘内容。
+    fn release_open(&mut self, path: &Path, client: ClientId) {
+        if let Some(owners) = self.open_by.get_mut(path) {
+            owners.remove(&client);
+            if !owners.is_empty() {
+                return;
+            }
+            self.open_by.remove(path);
+        }
+        // 源码目录里的文件回到磁盘上的当前内容。VFS 的磁盘侧可能是旧的：打开之后才建的文件
+        // 不一定有监听事件，磁盘侧还是空的，关闭会被当成删除。
+        if self.project.source_root_of(path).is_some() {
+            let contents = self.read_from_disk(path);
+            self.vfs_mut().set_disk_contents(path, contents);
+        }
+        let file_id = self.vfs_mut().set_overlay(path, None);
+        self.open_files.remove(&file_id);
+        self.signatures
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&file_id);
+        if let Ok(url) = proto::path_to_url(path) {
+            self.semantic_tokens.remove(&url);
+        }
+    }
+
+    /// 移除一个已断开的客户端及其会话状态；它声明的根不再被引用时触发卸载并重载剩余工程。
+    fn remove_client(&mut self, client: ClientId) {
+        let open: Vec<PathBuf> = self
+            .open_by
+            .iter()
+            .filter(|(_, owners)| owners.contains(&client))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in open {
+            self.release_open(&path, client);
+        }
+        self.clients.lock().unwrap().remove(&client);
+        self.req_queues.remove(&client);
+        self.shutting_down.remove(&client);
+        self.client_configs.remove(&client);
+        self.client_langs.remove(&client);
+        let mut engine_reload = false;
+        if self.engine_client == Some(client) {
+            // 提供引擎配置的窗口断开了：改由仍在线的一个窗口提供，全部断开时等新窗口
+            // initialize 重新指定。否则新窗口沿用旧窗口的 JDK/编码等设置。
+            let previous_engine = self.engine_config.clone();
+            // 只从已 initialize、有自己配置的在线客户端中选下一个引擎。刚连上但还没
+            // initialize 的窗口不算：否则它会被误记为 engine，等它 initialize 时不再
+            // 触发引擎配置切换和工程重载，新窗口会沿用旧窗口的 JDK / Maven 设置。
+            let next = {
+                let clients = self.clients.lock().unwrap();
+                self.client_configs
+                    .keys()
+                    .copied()
+                    .filter(|client| clients.contains_key(client))
+                    .min()
+            };
+            self.engine_client = next;
+            if let Some(next) = next {
+                if let Some(config) = self.client_configs.get(&next).cloned() {
+                    self.engine_config = config.clone();
+                    // 当前正在处理的是离开窗口的消息，先切到新引擎的配置和语言，
+                    // 这样随后触发的工程重载会用新引擎的设置。
+                    self.config = config.clone();
+                    config.apply_project_model_settings();
+                    if let Some(&lang) = self.client_langs.get(&next) {
+                        base_db::set_lang(lang);
+                    }
+                    engine_reload = config.project_model_differs_from(&previous_engine);
+                }
+            } else {
+                self.config = self.engine_config.clone();
+            }
+        }
+        let had_roots = self.client_roots.remove(&client).is_some();
+        if self.daemon && self.clients.lock().unwrap().is_empty() {
+            // daemon 先留着：等空闲超时再退出。期间重开的窗口（同一根）可直接复用已导入
+            // 工程；只有新客户端声明不同根时，`sync_roots` 才会把旧根卸载。
+            return;
+        }
+        let mut reload = engine_reload;
+        if had_roots {
+            let (_added, removed) = self.sync_roots();
+            if !removed.is_empty() {
+                self.queue_unload(removed);
+                reload = true;
+            }
+        }
+        if reload && !self.clients.lock().unwrap().is_empty() {
+            if engine_reload {
+                self.reload_config = Some(self.engine_config.clone());
+            }
+            self.start_project_load();
+        }
+    }
+
+    /// 某个客户端自己的配置。
+    fn client_config(&self, client: ClientId) -> Option<&Config> {
+        self.client_configs
+            .get(&client)
+            .map(|config| config.as_ref())
+    }
+
+    /// 是否至少有一个（或 stdio 模式下只有一个）客户端满足配置条件。
+    fn any_client_config(&self, predicate: impl Fn(&Config) -> bool) -> bool {
+        let clients = self.clients.lock().unwrap();
+        if clients.is_empty() {
+            return !self.daemon && predicate(&self.config);
+        }
+        clients
+            .keys()
+            .any(|client| self.client_config(*client).is_some_and(&predicate))
+    }
+
+    /// 处理来自共享连接（daemon 下所有连接都是共享连接）的消息。
+    fn dispatch_inbound(&mut self, inbound: Inbound) {
+        let Inbound::Message(client, message) = inbound else {
+            if let Inbound::Closed(client) = inbound {
+                self.remove_client(client);
+            }
+            return;
+        };
+        // 处理这条消息期间，按该客户端自己的配置/语言运行；结束后恢复原状。
+        let previous_client = self.current_client;
+        let previous_config = self.config.clone();
+        let previous_lang = base_db::lang();
+        self.current_client = Some(client);
+        if let Some(config) = self.client_configs.get(&client) {
+            self.config = config.clone();
+        }
+        if let Some(&lang) = self.client_langs.get(&client) {
+            base_db::set_lang(lang);
+        }
+        match message {
+            Message::Request(request) => {
+                if request.method == lsp_types::request::Initialize::METHOD {
+                    self.on_secondary_initialize(client, request);
+                } else {
+                    self.on_request(request);
+                }
+            }
+            Message::Notification(notification) => {
+                if notification.method == lsp_types::notification::Exit::METHOD {
+                    self.remove_client(client);
+                } else {
+                    self.on_notification(notification);
+                }
+            }
+            Message::Response(response) => self.on_client_response(response),
+        }
+        self.current_client = previous_client;
+        let mut restore_lang = previous_lang;
+        if self.daemon && previous_client.is_none() {
+            // 空闲时或处理完客户端消息后，回到在线引擎客户端（或仍保留的引擎配置）的配置/语言
+            self.config = self.engine_config.clone();
+            if let Some(lang) = self
+                .engine_client
+                .and_then(|client| self.client_langs.get(&client).copied())
+            {
+                restore_lang = lang;
+            }
+        } else {
+            self.config = previous_config;
+        }
+        base_db::set_lang(restore_lang);
+    }
+
+    /// 后加入的窗口的 `initialize`：不新建分析状态，只把自己的根并入共享工作区，
+    /// 同时读取并保存该客户端自己的 capabilities / initializationOptions / locale。
+    fn on_secondary_initialize(&mut self, client: ClientId, request: Request) {
+        let request_id = request.id.clone();
+        let result = self.initialize_secondary(client, request);
+        let response = match result {
+            Ok(result) => Response {
+                id: request_id,
+                result: Some(result),
+                error: None,
+            },
+            Err(err) => Response {
+                id: request_id,
+                result: None,
+                error: Some(lsp_server::ResponseError {
+                    code: ErrorCode::InternalError as i32,
+                    message: format!("{err:#}"),
+                    data: None,
+                }),
+            },
+        };
+        let sender = self.clients.lock().unwrap().get(&client).cloned();
+        tracing::info!(
+            "次级 initialize 回复: client={client:?}, sender_found={}, id={:?}",
+            sender.is_some(),
+            response.id
+        );
+        if let Some(sender) = sender {
+            let _ = sender.send(Message::Response(response));
+        }
+        // 该客户端支持动态注册文件监听时，请它监听工作区变化（每个客户端各自注册）
+        if self
+            .client_config(client)
+            .is_some_and(|c| c.dynamic_watchers)
+        {
+            self.register_watchers_for(client);
+        }
+    }
+
+    fn initialize_secondary(
+        &mut self,
+        client: ClientId,
+        request: Request,
+    ) -> anyhow::Result<serde_json::Value> {
+        let raw_caps = request
+            .params
+            .get("capabilities")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let params: lsp_types::InitializeParams = serde_json::from_value(request.params)?;
+        let mut config = Config::new(
+            &params.capabilities,
+            &raw_caps,
+            params.initialization_options.clone(),
+        );
+        config.client_name = params.client_info.as_ref().map(|info| info.name.clone());
+        let capabilities = server_capabilities(&config)?;
+        let config = Arc::new(config);
+        let lang = base_db::lang_of_locale(params.locale.as_deref());
+        base_db::set_lang(lang);
+        self.client_langs.insert(client, lang);
+        self.client_configs.insert(client, config.clone());
+        self.config = config.clone();
+        // 引擎配置提供者（daemon 里首个在线的窗口）决定全进程共用的工程导入选项。
+        // 空闲后重连时如果它换了一组导入选项（JDK/编码/Maven/Gradle），旧工程要按新配置重载。
+        let was_engine = self.engine_client.is_none();
+        let previous_engine = self.engine_config.clone();
+        if was_engine {
+            self.engine_client = Some(client);
+            self.engine_config = config.clone();
+            config.apply_project_model_settings();
+        }
+        let engine_reload = was_engine && config.project_model_differs_from(&previous_engine);
+        // 没有声明根的窗口不带来工程：daemon 的当前目录是最早那个窗口的，和它无关
+        self.client_roots.insert(client, declared_roots(&params));
+        let (added, removed) = self.sync_roots();
+        let changed = added || !removed.is_empty();
+        if !removed.is_empty() {
+            self.queue_unload(removed);
+        }
+        if changed || engine_reload {
+            if engine_reload {
+                self.reload_config = Some(config.clone());
+            }
+            // 首次导入会把 begin 广播给所有窗口，导入完成时 end 也广播。
+            let was_loading = self.loading;
+            self.start_project_load();
+            if was_loading {
+                // 这次根只是并进了正在进行的导入：新窗口错过了 begin，补一条给它。
+                self.start_progress_for(
+                    client,
+                    LOAD_TOKEN,
+                    base_db::trs!("导入工程", "Importing project"),
+                );
+            }
+        } else if self.loading {
+            // 别的窗口已经触发了全量导入：让这个窗口也看到正在导入，避免它一直等。
+            self.start_progress_for(
+                client,
+                LOAD_TOKEN,
+                base_db::trs!("导入工程", "Importing project"),
+            );
+        } else if config.work_done_progress {
+            // 工程早已导入完成：补一对 begin/end，让窗口的导入提示能收尾。
+            self.start_progress_for(
+                client,
+                LOAD_TOKEN,
+                base_db::trs!("导入工程", "Importing project"),
+            );
+            self.notify_to::<lsp_types::notification::Progress>(
+                client,
+                lsp_types::ProgressParams {
+                    token: lsp_types::NumberOrString::String(LOAD_TOKEN.to_owned()),
+                    value: lsp_types::ProgressParamsValue::WorkDone(
+                        lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
+                            message: None,
+                        }),
+                    ),
+                },
+            );
+        }
+        Ok(serde_json::json!({
+            "capabilities": capabilities,
+            "serverInfo": { "name": "java-analyzer", "version": env!("CARGO_PKG_VERSION") },
+        }))
     }
 
     // ------------------------------------------------------------------
@@ -430,8 +940,25 @@ impl GlobalState {
     // ------------------------------------------------------------------
 
     fn send(&self, message: Message) {
-        // 客户端断开后发送会失败；主循环随后会因为接收端关闭而退出
-        let _ = self.sender.send(message);
+        // 优先发给当前正在处理的客户端；客户端断开后发送会失败。stdio 模式下最后回退到
+        // 0 号主连接；daemon 模式下后台任务没有当前客户端，就不发给任何人（需要广播的
+        // 调用方会显式用 notify_all / notify_clients_where）。
+        let sender = {
+            let clients = self.clients.lock().unwrap();
+            self.current_client
+                .and_then(|client| clients.get(&client))
+                .or_else(|| clients.get(&ClientId(0)))
+                .cloned()
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(message);
+        }
+    }
+
+    /// 当前客户端的请求队列。请求 id 是客户端本地的，多个窗口之间可能重复。
+    fn req_queue(&mut self) -> &mut lsp_server::ReqQueue<(String, Instant), ResponseHandler> {
+        let client = self.current_client.unwrap_or(ClientId(0));
+        self.req_queues.entry(client).or_default()
     }
 
     pub(crate) fn notify<N: lsp_types::notification::Notification>(&self, params: N::Params) {
@@ -442,72 +969,212 @@ impl GlobalState {
         }));
     }
 
+    /// 定向通知：只发给指定客户端。
+    fn notify_to<N: lsp_types::notification::Notification>(
+        &self,
+        client: ClientId,
+        params: N::Params,
+    ) {
+        let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
+        self.send_to(
+            client,
+            Message::Notification(Notification {
+                method: N::METHOD.to_owned(),
+                params,
+            }),
+        );
+    }
+
     fn request<R: lsp_types::request::Request>(
         &mut self,
         params: R::Params,
         handler: ResponseHandler,
     ) {
         let request = self
-            .req_queue
+            .req_queue()
             .outgoing
             .register(R::METHOD.to_owned(), params, handler);
         self.send(Message::Request(request));
     }
 
+    /// 定向请求：发给指定客户端，响应回到该客户端的 outgoing 队列。
+    fn request_to<R: lsp_types::request::Request>(
+        &mut self,
+        client: ClientId,
+        params: R::Params,
+        handler: ResponseHandler,
+    ) {
+        let request = self
+            .req_queues
+            .entry(client)
+            .or_default()
+            .outgoing
+            .register(R::METHOD.to_owned(), params, handler);
+        self.send_to(client, Message::Request(request));
+    }
+
     /// 回复一个请求。已经被取消（并回复过）的请求不再回复。
     fn respond(&mut self, response: Response) {
-        if let Some((method, start)) = self.req_queue.incoming.complete(&response.id) {
+        let completed = self.req_queue().incoming.complete(&response.id);
+        if let Some((method, start)) = completed {
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send(Message::Response(response));
         }
     }
 
-    pub(crate) fn show_message(&self, typ: lsp_types::MessageType, message: String) {
-        self.notify::<lsp_types::notification::ShowMessage>(lsp_types::ShowMessageParams {
-            typ,
-            message,
+    /// 把响应发回发起请求的客户端（工作线程的回复用这个，避免误发到当前客户端）。
+    fn respond_to(&mut self, client: ClientId, response: Response) {
+        let completed = self
+            .req_queues
+            .entry(client)
+            .or_default()
+            .incoming
+            .complete(&response.id);
+        if let Some((method, start)) = completed {
+            tracing::debug!("{method} 耗时 {:?}", start.elapsed());
+            self.send_to(client, Message::Response(response));
+        }
+    }
+
+    /// 向指定客户端发送消息。客户端断开后发送会失败，主循环随后因接收端关闭而退出。
+    fn send_to(&self, client: ClientId, message: Message) {
+        // 严格按目标客户端发送；客户端已断开就丢弃，不能回退到 0 号主连接，
+        // 否则 stdio+shared 混合模式下会把次级窗口的响应/通知错发给主窗口。
+        let sender = self.clients.lock().unwrap().get(&client).cloned();
+        if let Some(sender) = sender {
+            let _ = sender.send(message);
+        }
+    }
+
+    /// 通知所有客户端：共享工作区时诊断等结果要广播，不能只发给主窗口。
+    fn notify_all<N: lsp_types::notification::Notification>(&self, params: N::Params) {
+        let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
+        let message = Message::Notification(Notification {
+            method: N::METHOD.to_owned(),
+            params,
         });
+        let senders: Vec<Sender<Message>> =
+            self.clients.lock().unwrap().values().cloned().collect();
+        for sender in senders {
+            let _ = sender.send(message.clone());
+        }
+    }
+
+    /// 只发给满足配置条件的客户端（各客户端 capabilities/options 可能不同）。
+    fn notify_clients_where<N: lsp_types::notification::Notification>(
+        &self,
+        params: N::Params,
+        allowed: impl Fn(&Config) -> bool,
+    ) {
+        let params = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
+        let message = Message::Notification(Notification {
+            method: N::METHOD.to_owned(),
+            params,
+        });
+        let senders: Vec<Sender<Message>> = {
+            let clients = self.clients.lock().unwrap();
+            clients
+                .iter()
+                .filter(|(client, _)| self.client_config(**client).is_some_and(&allowed))
+                .map(|(_, sender)| sender.clone())
+                .collect()
+        };
+        for sender in senders {
+            let _ = sender.send(message.clone());
+        }
+    }
+
+    pub(crate) fn show_message(&self, typ: lsp_types::MessageType, message: String) {
+        if self.current_client.is_some() {
+            self.notify::<lsp_types::notification::ShowMessage>(lsp_types::ShowMessageParams {
+                typ,
+                message,
+            });
+        } else {
+            // daemon 空闲或后台导入期间没有当前客户端：广播给在线窗口
+            self.notify_all::<lsp_types::notification::ShowMessage>(lsp_types::ShowMessageParams {
+                typ,
+                message,
+            });
+        }
     }
 
     fn begin_progress(&mut self, token: &str, title: &str) {
-        if !self.config.work_done_progress {
+        let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
+        for client in clients {
+            self.start_progress_for(client, token, title);
+        }
+    }
+
+    /// 给指定客户端开一条进度（多窗口共享时每个窗口各自一条）。
+    fn start_progress_for(&mut self, client: ClientId, token: &str, title: &str) {
+        if !self
+            .client_config(client)
+            .is_some_and(|cfg| cfg.work_done_progress)
+        {
             return;
         }
         let token = lsp_types::NumberOrString::String(token.to_owned());
-        self.request::<lsp_types::request::WorkDoneProgressCreate>(
+        self.request_to::<lsp_types::request::WorkDoneProgressCreate>(
+            client,
             lsp_types::WorkDoneProgressCreateParams {
                 token: token.clone(),
             },
             |_, _| {},
         );
-        self.notify::<lsp_types::notification::Progress>(lsp_types::ProgressParams {
-            token,
-            value: lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::Begin(
-                lsp_types::WorkDoneProgressBegin {
-                    title: title.to_owned(),
-                    cancellable: Some(false),
-                    message: None,
-                    percentage: None,
-                },
-            )),
-        });
+        self.notify_to::<lsp_types::notification::Progress>(
+            client,
+            lsp_types::ProgressParams {
+                token,
+                value: lsp_types::ProgressParamsValue::WorkDone(
+                    lsp_types::WorkDoneProgress::Begin(lsp_types::WorkDoneProgressBegin {
+                        title: title.to_owned(),
+                        cancellable: Some(false),
+                        message: None,
+                        percentage: None,
+                    }),
+                ),
+            },
+        );
     }
 
     fn end_progress(&self, token: &str, message: Option<String>) {
-        if !self.config.work_done_progress {
-            return;
+        let token = lsp_types::NumberOrString::String(token.to_owned());
+        let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
+        for client in clients {
+            if !self
+                .client_config(client)
+                .is_some_and(|cfg| cfg.work_done_progress)
+            {
+                continue;
+            }
+            self.notify_to::<lsp_types::notification::Progress>(
+                client,
+                lsp_types::ProgressParams {
+                    token: token.clone(),
+                    value: lsp_types::ProgressParamsValue::WorkDone(
+                        lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
+                            message: message.clone(),
+                        }),
+                    ),
+                },
+            );
         }
-        self.notify::<lsp_types::notification::Progress>(lsp_types::ProgressParams {
-            token: lsp_types::NumberOrString::String(token.to_owned()),
-            value: lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::End(
-                lsp_types::WorkDoneProgressEnd { message },
-            )),
-        });
     }
 
-    /// 请客户端监听源码和构建文件的变化。
+    /// 请支持动态注册监听的客户端监听源码和构建文件的变化。
     fn register_watchers(&mut self) {
-        if !self.config.dynamic_watchers {
+        let Some(client) = self.current_client else {
+            return;
+        };
+        self.register_watchers_for(client);
+    }
+
+    fn register_watchers_for(&mut self, client: ClientId) {
+        if !self
+            .client_config(client)
+            .is_some_and(|cfg| cfg.dynamic_watchers)
+        {
             return;
         }
         let globs = [
@@ -542,7 +1209,8 @@ impl GlobalState {
             method: lsp_types::notification::DidChangeWatchedFiles::METHOD.to_owned(),
             register_options: serde_json::to_value(options).ok(),
         };
-        self.request::<lsp_types::request::RegisterCapability>(
+        self.request_to::<lsp_types::request::RegisterCapability>(
+            client,
             lsp_types::RegistrationParams {
                 registrations: vec![registration],
             },
@@ -550,16 +1218,33 @@ impl GlobalState {
         );
     }
 
+    /// 向满足配置条件的每个客户端各发一条请求（各客户端 capabilities 可能不同）。
+    fn request_clients_where<R: lsp_types::request::Request>(
+        &mut self,
+        params: R::Params,
+        allowed: impl Fn(&Config) -> bool,
+    ) where
+        R::Params: Clone,
+    {
+        let clients: Vec<ClientId> = self.clients.lock().unwrap().keys().copied().collect();
+        for client in clients {
+            if self.client_config(client).is_some_and(&allowed) {
+                self.request_to::<R>(client, params.clone(), |_, _| {});
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // 请求
     // ------------------------------------------------------------------
 
     fn on_request(&mut self, request: Request) {
-        self.req_queue
+        let client = self.current_client.unwrap_or(ClientId(0));
+        self.req_queue()
             .incoming
             .register(request.id.clone(), (request.method.clone(), Instant::now()));
 
-        if self.shutdown_requested {
+        if self.shutting_down.contains(&client) {
             self.respond(Response::new_err(
                 request.id,
                 ErrorCode::InvalidRequest as i32,
@@ -568,13 +1253,23 @@ impl GlobalState {
             return;
         }
         if request.method == lsp_types::request::Shutdown::METHOD {
-            self.shutdown_requested = true;
-            for deferred in std::mem::take(&mut self.deferred_requests) {
-                self.respond(Response::new_err(
-                    deferred.id,
-                    ErrorCode::InvalidRequest as i32,
-                    base_db::tr!("服务器正在关闭", "The server is shutting down"),
-                ));
+            // 每个窗口的生命周期互相独立：只把发起 shutdown 的客户端记为关闭，
+            // 并且只拒绝它自己的延迟请求，不能波及其他共享窗口
+            self.shutting_down.insert(client);
+            let deferred = std::mem::take(&mut self.deferred_requests);
+            let (mine, others) = deferred
+                .into_iter()
+                .partition(|(owner, _)| *owner == client);
+            self.deferred_requests = others;
+            for (_, deferred) in mine {
+                self.respond_to(
+                    client,
+                    Response::new_err(
+                        deferred.id,
+                        ErrorCode::InvalidRequest as i32,
+                        base_db::tr!("服务器正在关闭", "The server is shutting down"),
+                    ),
+                );
             }
             self.respond(Response::new_ok(request.id, serde_json::Value::Null));
             return;
@@ -620,7 +1315,7 @@ impl GlobalState {
                 || request.method == lsp_ext::ReplaceLibraries::METHOD
                 || request.method == project_classpath::METHOD)
         {
-            self.deferred_requests.push(request);
+            self.deferred_requests.push((client, request));
             return;
         }
         self.dispatch(request);
@@ -636,8 +1331,11 @@ impl GlobalState {
                     .filter(|params| params.scope == lsp_ext::UsagesScope::All)
             {
                 let snap = self.snapshot();
+                let lang = snap.lang;
                 let tx = self.task_tx.clone();
                 self.pool.spawn(Tier::Background, move || {
+                    // 后台任务不在消息处理线程上：带上发起请求的客户端语言
+                    base_db::set_lang(lang);
                     let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         library_usages::plan(&snap, &params)
                     }));
@@ -922,14 +1620,18 @@ impl GlobalState {
             // 目录没有磁盘缓存：每次请求都重新索引（客户端的构建会写回同一个目录），
             // 再用指纹判断类的内容是否真的变了；没变就不重建类路径、不刷新诊断。
             // 目录容器要读并解析每个 class 文件，放到后台做，主循环才能继续处理编辑和取消。
+            let client = self.current_client.unwrap_or(ClientId(0));
+            let lang = base_db::lang();
             let tx = self.task_tx.clone();
             // 加库不改变模块，各模块用的 JDK 也就不变
             let plan = self.class_path.plan().clone();
             self.pool.spawn(Tier::Background, move || {
+                base_db::set_lang(lang);
                 let class_path = Arc::new(project_model::build_class_paths(&graph, &plan));
                 let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
                 let fingerprint = class_path.fingerprint_of(&managed);
                 let _ = tx.send(Task::LibrariesBuilt {
+                    client,
                     id,
                     generation,
                     snapshot,
@@ -953,7 +1655,8 @@ impl GlobalState {
     }
 
     fn on_client_response(&mut self, response: Response) {
-        if let Some(handler) = self.req_queue.outgoing.complete(response.id.clone()) {
+        let handler = self.req_queue().outgoing.complete(response.id.clone());
+        if let Some(handler) = handler {
             handler(self, response);
         }
     }
@@ -987,7 +1690,8 @@ impl GlobalState {
                     lsp_types::NumberOrString::String(id) => id.into(),
                 };
                 // 立刻回复"已取消"；任务稍后算完时发现请求已不在队列里，结果被丢弃
-                if let Some(response) = self.req_queue.incoming.cancel(id) {
+                let cancelled = self.req_queue().incoming.cancel(id);
+                if let Some(response) = cancelled {
                     self.send(Message::Response(response));
                 }
             }
@@ -998,6 +1702,10 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
+                self.open_by
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(self.current_client.unwrap_or(ClientId(0)));
                 let empty = p.text_document.text.trim().is_empty();
                 let file_id = self
                     .vfs_mut()
@@ -1083,18 +1791,7 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
-                // 源码目录里的文件回到磁盘上的当前内容。VFS 的磁盘侧可能是旧的：打开之后才建的文件
-                // 不一定有监听事件，磁盘侧还是空的，关闭会被当成删除
-                if self.project.source_root_of(&path).is_some() {
-                    let contents = self.read_from_disk(&path);
-                    self.vfs_mut().set_disk_contents(&path, contents);
-                }
-                let file_id = self.vfs_mut().set_overlay(&path, None);
-                self.open_files.remove(&file_id);
-                self.signatures
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&file_id);
+                self.release_open(&path, self.current_client.unwrap_or(ClientId(0)));
                 self.semantic_tokens.remove(&p.text_document.uri);
                 if !self.config.pull_diagnostics {
                     self.notify::<notif::PublishDiagnostics>(lsp_types::PublishDiagnosticsParams {
@@ -1147,24 +1844,42 @@ impl GlobalState {
                     .iter()
                     .filter_map(|f| proto::url_to_path(&f.uri).ok())
                     .collect();
-                self.roots.retain(|root| !removed.contains(root));
+                let client = self.current_client.unwrap_or(ClientId(0));
+                let roots = self.client_roots.entry(client).or_default();
+                roots.retain(|root| !removed.contains(root));
                 for folder in &p.event.added {
                     if let Ok(path) = proto::url_to_path(&folder.uri) {
-                        if !self.roots.contains(&path) {
-                            self.roots.push(path);
+                        if !roots.contains(&path) {
+                            roots.push(path);
                         }
                     }
                 }
-                self.start_project_load();
+                let (added, removed_roots) = self.sync_roots();
+                if !removed_roots.is_empty() {
+                    self.queue_unload(removed_roots.clone());
+                }
+                if added || !removed_roots.is_empty() {
+                    self.start_project_load();
+                }
             }
             notif::DidChangeConfiguration::METHOD => {
                 let Some(p) = params::<notif::DidChangeConfiguration>(notification) else {
                     return;
                 };
+                let client = self.current_client.unwrap_or(ClientId(0));
                 let mut config = (*self.config).clone();
                 let reload = config.update(p.settings);
-                self.config = Arc::new(config);
-                if reload {
+                let config = Arc::new(config);
+                self.config = config.clone();
+                // 只改发起配置变更的客户端；daemon 中首个客户端同时是引擎配置的来源
+                if let Some(existing) = self.client_configs.get_mut(&client) {
+                    *existing = config.clone();
+                }
+                if self.engine_client == Some(client) {
+                    self.engine_config = config.clone();
+                }
+                if reload && self.engine_client == Some(client) {
+                    self.reload_config = Some(config);
                     self.start_project_load();
                 }
             }
@@ -1258,7 +1973,7 @@ impl GlobalState {
     fn start_fallback_watcher(&mut self) {
         use notify::Watcher;
 
-        if self.config.dynamic_watchers {
+        if !self.any_client_config(|cfg| !cfg.dynamic_watchers) {
             return;
         }
         let tx = self.task_tx.clone();
@@ -1531,8 +2246,7 @@ impl GlobalState {
         // 客户端只在自己编辑文件时重新拉取诊断；磁盘上的改动（git、外部工具、自带的监听器）
         // 和关闭时丢弃的编辑它不知道，依赖这些文件的已打开文件要请它重新拉取
         if unseen
-            && self.config.pull_diagnostics
-            && self.config.diagnostic_refresh
+            && self.any_client_config(|cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh)
             && self.diagnostic_refresh_at.is_none()
         {
             self.diagnostic_refresh_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
@@ -1542,41 +2256,65 @@ impl GlobalState {
         }
     }
 
-    /// push 模型：为所有打开的文件重新计算诊断。
+    /// push 模型：为所有打开的文件重新计算诊断，只推给不支持拉取的客户端。
     fn push_diagnostics(&mut self) {
-        if self.config.pull_diagnostics {
+        let targets: Vec<ClientId> = self
+            .clients
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .filter(|client| {
+                self.client_config(*client)
+                    .is_some_and(|cfg| !cfg.pull_diagnostics)
+            })
+            .collect();
+        if targets.is_empty() {
             return;
         }
         let open: Vec<(FileId, i32)> = self.open_files.iter().map(|(id, v)| (*id, *v)).collect();
-        for (file_id, version) in open {
-            let snap = self.snapshot();
-            let tx = self.task_tx.clone();
-            self.pool.spawn(Tier::Normal, move || {
-                // 被取消时什么都不发：打断它的那次编辑会触发下一轮
-                if let Ok(Some((url, diagnostics))) = handlers::compute_diagnostics(&snap, file_id)
-                {
-                    let _ = tx.send(Task::Diagnostics {
-                        url,
-                        version: Some(version),
-                        diagnostics,
-                    });
-                }
-            });
+        for target in targets {
+            // 不同客户端的语言/配置可能不同，各算各的诊断；只推给这一个客户端。
+            for (file_id, version) in &open {
+                let snap = self.snapshot_for(target);
+                let tx = self.task_tx.clone();
+                let (file_id, version) = (*file_id, *version);
+                self.pool.spawn(Tier::Normal, move || {
+                    base_db::set_lang(snap.lang);
+                    // 被取消时什么都不发：打断它的那次编辑会触发下一轮
+                    if let Ok(Some((url, diagnostics))) =
+                        handlers::compute_diagnostics(&snap, file_id)
+                    {
+                        let _ = tx.send(Task::Diagnostics {
+                            url,
+                            version: Some(version),
+                            diagnostics,
+                            clients: vec![target],
+                        });
+                    }
+                });
+            }
         }
     }
 
     /// 输入或导入时修改接连到达：第一次修改之后等一小段时间再发，期间的修改都算在这一次里。
     fn notify_markers_changed(&mut self) {
-        if self.config.spring_bean_markers_changed && self.bean_markers_changed_at.is_none() {
+        if self.any_client_config(|cfg| cfg.spring_bean_markers_changed)
+            && self.bean_markers_changed_at.is_none()
+        {
             self.bean_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
-        if self.config.spring_aop_markers_changed && self.aop_markers_changed_at.is_none() {
+        if self.any_client_config(|cfg| cfg.spring_aop_markers_changed)
+            && self.aop_markers_changed_at.is_none()
+        {
             self.aop_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
-        if self.config.spring_event_markers_changed && self.event_markers_changed_at.is_none() {
+        if self.any_client_config(|cfg| cfg.spring_event_markers_changed)
+            && self.event_markers_changed_at.is_none()
+        {
             self.event_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
-        if self.config.spring_config_associations_changed
+        if self.any_client_config(|cfg| cfg.spring_config_associations_changed)
             && self.config_associations_changed_at.is_none()
         {
             self.config_associations_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
@@ -1587,12 +2325,17 @@ impl GlobalState {
     fn refresh_client(&mut self) {
         self.push_diagnostics();
         self.notify_markers_changed();
-        if self.config.pull_diagnostics && self.config.diagnostic_refresh {
+        if self.any_client_config(|cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh) {
             self.diagnostic_refresh_at = None;
-            self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
+            self.request_clients_where::<lsp_types::request::WorkspaceDiagnosticRefresh>(
+                (),
+                |cfg| cfg.pull_diagnostics && cfg.diagnostic_refresh,
+            );
         }
-        if self.config.semantic_tokens_refresh {
-            self.request::<lsp_types::request::SemanticTokensRefresh>((), |_, _| {});
+        if self.any_client_config(|cfg| cfg.semantic_tokens_refresh) {
+            self.request_clients_where::<lsp_types::request::SemanticTokensRefresh>((), |cfg| {
+                cfg.semantic_tokens_refresh
+            });
         }
     }
 
@@ -1606,17 +2349,45 @@ impl GlobalState {
             self.reload_requested = true;
             return;
         }
+        if self.roots.is_empty() {
+            // 独立 daemon 在第一个窗口接入前没有工作区；等 initialize 之后再导入。
+            self.reload_requested = false;
+            self.reload_config = None;
+            return;
+        }
         self.loading = true;
         self.begin_progress(LOAD_TOKEN, base_db::trs!("导入工程", "Importing project"));
 
-        let roots = self.roots.clone();
-        let options = self.config.load_options();
-        let fallback_encoding = self.config.fallback_encoding();
+        // 每个窗口的根单独一组；没有窗口在线时（空闲期间的重新导入）留着的根算一组
+        let mut windows: Vec<(ClientId, Vec<PathBuf>)> = self
+            .client_roots
+            .iter()
+            .map(|(client, roots)| (*client, roots.clone()))
+            .collect();
+        windows.sort_by_key(|(client, _)| *client);
+        let mut windows: Vec<Vec<PathBuf>> = windows.into_iter().map(|(_, roots)| roots).collect();
+        if windows.iter().all(|roots| roots.is_empty()) {
+            windows = vec![self.roots.clone()];
+        }
+        // 工程导入始终以引擎客户端的配置/语言为准；其他窗口改根或断开只触发重载，
+        // 不能把自己的 JDK/Maven/编码等选项带进共享工程。
+        let load_config = self
+            .reload_config
+            .take()
+            .unwrap_or_else(|| self.engine_config.clone());
+        load_config.apply_project_model_settings();
+        let options = load_config.load_options();
+        let fallback_encoding = load_config.fallback_encoding();
+        let load_lang = self
+            .engine_client
+            .and_then(|client| self.client_langs.get(&client).copied())
+            .unwrap_or_else(base_db::lang);
         let tx = self.task_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("ja-project-load".to_owned())
             .spawn(move || {
-                let project = project_model::load_projects(&roots, &options);
+                base_db::set_lang(load_lang);
+                let project = project_model::load_window_projects(&windows, &options);
                 let class_path =
                     project_model::build_class_paths(&project.graph, &project.platforms);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
@@ -1641,6 +2412,7 @@ impl GlobalState {
                     class_path,
                     files,
                     configs,
+                    fallback_encoding,
                     lombok_configs,
                 })));
             });
@@ -1672,8 +2444,13 @@ impl GlobalState {
             return;
         }
         if self.loading && self.project.modules.is_empty() {
-            if !self.pending_skeletons.contains(&path) {
-                self.pending_skeletons.push(path);
+            let owner = self.current_client.unwrap_or(ClientId(0));
+            if !self
+                .pending_skeletons
+                .iter()
+                .any(|(pending, _)| pending == &path)
+            {
+                self.pending_skeletons.push((path, owner));
             }
             return;
         }
@@ -1732,10 +2509,12 @@ impl GlobalState {
             .cloned()
             .unwrap_or_else(|| PathBuf::from("."));
         let tx = self.task_tx.clone();
+        let lang = base_db::lang();
         self.downloading_sources = true;
         let spawned = std::thread::Builder::new()
             .name("download-sources".to_owned())
             .spawn(move || {
+                base_db::set_lang(lang);
                 let sources = project_model::download_sources(&jar, &root);
                 let _ = tx.send(Task::SourcesDownloaded { jar, sources });
             });
@@ -1815,6 +2594,7 @@ impl GlobalState {
             class_path,
             files,
             configs,
+            fallback_encoding,
             lombok_configs,
         } = load;
         for message in &project.messages {
@@ -1829,7 +2609,7 @@ impl GlobalState {
             class_path.class_count(),
         );
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
-            .with_fallback(self.config.fallback_encoding());
+            .with_fallback(fallback_encoding);
         let mut graph = project.graph;
         self.attach_sources_to_libraries(&mut graph);
         self.base_project = Arc::new(graph);
@@ -1853,6 +2633,53 @@ impl GlobalState {
         self.build_files = project.build_files;
         self.libraries.clear();
 
+        // 根变化（关闭或新增）都要清掉对应的旧文件和已算好的分析数据，再重建分析库。
+        // 每次重新导入都从新的 AnalysisHost 开始：只换 project 不会释放 salsa 里已经算过的
+        // 数据和各线程堆里被取代的旧页，逐步加入根时会越积越多。
+        let removed_roots = std::mem::take(&mut self.unload_roots);
+        {
+            let pruned: Vec<(FileId, PathBuf)> = {
+                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                vfs.iter()
+                    .filter(|(_, path)| {
+                        removed_roots.iter().any(|root| path.starts_with(root))
+                            && !self.roots.iter().any(|root| path.starts_with(root))
+                            // 别的窗口可以打开自己的根之外的文件：它还开着，编辑器里的文本不能丢
+                            && !self.open_by.contains_key(*path)
+                    })
+                    .map(|(id, path)| (id, path.to_path_buf()))
+                    .collect()
+            };
+            let pruned_ids: FxHashSet<FileId> = pruned.iter().map(|(id, _)| *id).collect();
+            let pruned_paths: FxHashSet<PathBuf> =
+                pruned.iter().map(|(_, path)| path.clone()).collect();
+            {
+                let mut vfs = self.vfs_mut();
+                for path in &pruned_paths {
+                    vfs.set_disk_contents(path, None);
+                    vfs.set_overlay(path, None);
+                }
+            }
+            for path in &pruned_paths {
+                if let Ok(url) = proto::path_to_url(path) {
+                    self.semantic_tokens.remove(&url);
+                }
+            }
+            self.open_files.retain(|id, _| !pruned_ids.contains(id));
+            self.open_by.retain(|path, _| !pruned_paths.contains(path));
+            self.pending_opens.retain(|id| !pruned_ids.contains(id));
+            self.signatures
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|id, _| !pruned_ids.contains(id));
+            self.pending_skeletons
+                .retain(|(path, _)| !pruned_paths.contains(path));
+            self.skeleton_done
+                .retain(|path| !pruned_paths.contains(path));
+            self.priming = false;
+            self.host = AnalysisHost::new();
+        }
+
         let kinds: Vec<(FileId, FileKind)> = {
             let loaded: FxHashSet<PathBuf> = files
                 .iter()
@@ -1874,7 +2701,32 @@ impl GlobalState {
                 .map(|(id, path)| (id, self.file_kind(path)))
                 .collect()
         };
-        let (files, opened, _, _) = self.take_file_changes();
+        let (files, opened) = {
+            // 分析库重建后保留的文件都要重新进库；打开的文件带上编辑器的当前内容
+            let (files, opened): (Vec<_>, Vec<_>) = {
+                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                let files = vfs
+                    .iter()
+                    .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "java"))
+                    .map(|(id, path)| {
+                        let text = vfs.file_contents(id).cloned().unwrap_or_default();
+                        (
+                            id,
+                            Some(FileChange::at_path(
+                                &path.to_string_lossy(),
+                                text,
+                                self.file_kind(path),
+                            )),
+                        )
+                    })
+                    .collect();
+                let opened = self.open_files.keys().copied().collect();
+                (files, opened)
+            };
+            self.vfs_mut().take_changes();
+            self.pending_opens.clear();
+            (files, opened)
+        };
         let change = Change {
             files,
             opened,
@@ -1889,14 +2741,55 @@ impl GlobalState {
         };
         self.host.apply_change(change);
         self.end_progress(LOAD_TOKEN, None);
-        // 导入期间存起来的请求；客户端已经取消了的不再处理
-        for request in std::mem::take(&mut self.deferred_requests) {
-            if !self.req_queue.incoming.is_completed(&request.id) {
+        // 导入期间存起来的请求；客户端已经取消、关闭或发起过 shutdown 的不再处理，
+        // 按发起请求的客户端逐个派发（响应要回到对应的窗口）
+        // 马上还要再导入一次时（例如导入期间又有窗口接入）留到那次之后：现在的工程里还没有它的根
+        let deferred = if self.reload_requested && !self.roots.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.deferred_requests)
+        };
+        for (client, request) in deferred {
+            if self.shutting_down.contains(&client)
+                || !self.clients.lock().unwrap().contains_key(&client)
+            {
+                continue;
+            }
+            let previous_client = self.current_client.replace(client);
+            let previous_config = self.config.clone();
+            let previous_lang = base_db::lang();
+            if let Some(config) = self.client_configs.get(&client) {
+                self.config = config.clone();
+            }
+            if let Some(&lang) = self.client_langs.get(&client) {
+                base_db::set_lang(lang);
+            }
+            if !self.req_queue().incoming.is_completed(&request.id) {
                 self.dispatch(request);
             }
+            self.current_client = previous_client;
+            self.config = previous_config;
+            base_db::set_lang(previous_lang);
         }
-        for path in std::mem::take(&mut self.pending_skeletons) {
+        for (path, client) in std::mem::take(&mut self.pending_skeletons) {
+            if self.shutting_down.contains(&client)
+                || !self.clients.lock().unwrap().contains_key(&client)
+            {
+                continue;
+            }
+            let previous_client = self.current_client.replace(client);
+            let previous_config = self.config.clone();
+            let previous_lang = base_db::lang();
+            if let Some(config) = self.client_configs.get(&client) {
+                self.config = config.clone();
+            }
+            if let Some(&lang) = self.client_langs.get(&client) {
+                base_db::set_lang(lang);
+            }
             self.fill_new_file(path);
+            self.current_client = previous_client;
+            self.config = previous_config;
+            base_db::set_lang(previous_lang);
         }
 
         if self.reload_requested {
@@ -1913,12 +2806,9 @@ impl GlobalState {
     /// 还有请求在用快照时不打断它们，稍后再试。
     fn release_replaced_results(&mut self) {
         self.release_replaced_at = None;
-        if self.shutdown_requested {
-            return;
-        }
         if self.host.release_replaced_results() {
-            // 旧结果在这个线程上释放，空出来的页大多属于当初分配它们的 rayon 线程
-            crate::release_idle_worker_memory();
+            // 旧结果在这个线程上释放，空出来的页大多属于当初分配它们的 rayon/任务线程
+            crate::release_idle_worker_memory(&self.pool);
         } else {
             self.release_replaced_at = Some(Instant::now() + RELEASE_REPLACED_RETRY);
         }
@@ -1932,8 +2822,10 @@ impl GlobalState {
         self.priming = true;
         self.begin_progress(INDEX_TOKEN, base_db::trs!("建立索引", "Indexing"));
         let analysis = self.host.analysis();
+        let lang = base_db::lang();
         let tx = self.task_tx.clone();
         self.pool.spawn(Tier::Background, move || {
+            base_db::set_lang(lang);
             let start = Instant::now();
             let task = match analysis.prime_caches() {
                 Ok((files, symbols)) => Task::Primed {
@@ -1951,13 +2843,13 @@ impl GlobalState {
 
     fn on_task(&mut self, task: Task) {
         match task {
-            Task::Response(mut response) => {
+            Task::Response(client, mut response) => {
                 self.finish_library_scan(&mut response);
-                self.respond(response);
+                self.respond_to(client, response);
             }
             Task::LibraryUsagesPlanned { request, plan } => {
                 // 扫描期间客户端取消了请求：已经回复过，不必再搜
-                if self.req_queue.incoming.is_completed(&request.id) {
+                if self.req_queue().incoming.is_completed(&request.id) {
                     return;
                 }
                 if let Some(plan) = plan {
@@ -1969,6 +2861,7 @@ impl GlobalState {
                 url,
                 version,
                 diagnostics,
+                clients,
             } => {
                 // 过期的结果（文件在计算期间又被改了）直接丢弃
                 let current = proto::url_to_path(&url)
@@ -1978,13 +2871,32 @@ impl GlobalState {
                 if version.is_some() && current != version {
                     return;
                 }
-                self.notify::<lsp_types::notification::PublishDiagnostics>(
-                    lsp_types::PublishDiagnosticsParams {
-                        uri: url,
-                        diagnostics,
-                        version,
-                    },
-                );
+                let params = serde_json::to_value(lsp_types::PublishDiagnosticsParams {
+                    uri: url,
+                    diagnostics,
+                    version,
+                })
+                .unwrap_or(serde_json::Value::Null);
+                let message = Message::Notification(Notification {
+                    method: lsp_types::notification::PublishDiagnostics::METHOD.to_owned(),
+                    params,
+                });
+                let senders: Vec<Sender<Message>> = {
+                    let map = self.clients.lock().unwrap();
+                    clients
+                        .iter()
+                        .filter(|client| {
+                            !self.shutting_down.contains(client)
+                                && self
+                                    .client_config(**client)
+                                    .is_some_and(|cfg| !cfg.pull_diagnostics)
+                        })
+                        .filter_map(|client| map.get(client).cloned())
+                        .collect()
+                };
+                for sender in senders {
+                    let _ = sender.send(message.clone());
+                }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
             Task::SourcesDownloaded { jar, sources } => {
@@ -2000,7 +2912,7 @@ impl GlobalState {
                 millis,
             } => {
                 self.priming = false;
-                crate::release_idle_worker_memory();
+                crate::release_idle_worker_memory(&self.pool);
                 self.release_replaced_results();
                 tracing::info!("索引完成: {files} 个文件, {symbols} 个符号, {millis} ms");
                 self.end_progress(
@@ -2013,6 +2925,7 @@ impl GlobalState {
             }
             Task::FilesChanged(paths) => self.on_paths_changed(paths),
             Task::LibrariesBuilt {
+                client,
                 id,
                 generation,
                 snapshot,
@@ -2024,13 +2937,19 @@ impl GlobalState {
                 unresolved,
             } => {
                 // 请求已被取消（`$/cancelRequest` 已经回复过）：结果不再回复
-                if self.req_queue.incoming.is_completed(&id) {
+                if self
+                    .req_queues
+                    .entry(client)
+                    .or_default()
+                    .incoming
+                    .is_completed(&id)
+                {
                     return;
                 }
                 let mut result = library_snapshot::result(&snapshot, &graph, missing, unresolved);
                 if generation != self.library_build_generation {
                     // 更新的快照或重新导入取代了这次构建：不应用，changed 保持 0
-                    self.respond(Response::new_ok(id, result));
+                    self.respond_to(client, Response::new_ok(id, result));
                     return;
                 }
                 let contents_changed = self
@@ -2061,7 +2980,7 @@ impl GlobalState {
                     });
                     self.refresh_client();
                 }
-                self.respond(Response::new_ok(id, result));
+                self.respond_to(client, Response::new_ok(id, result));
             }
             Task::PrimeCancelled => {
                 // 已解析的部分留在缓存里，重来的代价只是剩余的文件
@@ -2106,9 +3025,11 @@ impl Dispatcher<'_> {
             }
         };
 
-        let snap = self.state.snapshot();
+        let client = self.state.current_client.unwrap_or(ClientId(0));
+        let snap = self.state.snapshot_for(client);
         let tx = self.state.task_tx.clone();
         self.state.pool.spawn(tier, move || {
+            base_db::set_lang(snap.lang);
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(snap, params)));
             let response = match outcome {
@@ -2140,7 +3061,7 @@ impl Dispatcher<'_> {
                     ),
                 ),
             };
-            let _ = tx.send(Task::Response(response));
+            let _ = tx.send(Task::Response(client, response));
         });
         self
     }
@@ -2167,7 +3088,7 @@ mod tests {
     use rustc_hash::FxHashSet;
     use vfs::{ChangeKind, Vfs};
 
-    use super::{is_build_file, stale_paths};
+    use super::*;
 
     #[test]
     fn maven_config_is_a_build_file_only_under_dot_mvn() {
@@ -2217,5 +3138,29 @@ mod tests {
             .take_changes()
             .iter()
             .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
+    }
+
+    #[test]
+    fn send_to_does_not_fall_back_to_primary_client() {
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let clients: ClientMap = Default::default();
+        let (primary_tx, primary_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(0), primary_tx);
+        let state = GlobalState::empty(config, clients);
+        state.send_to(
+            ClientId(9),
+            Message::Notification(Notification {
+                method: "test/stale".to_owned(),
+                params: serde_json::Value::Null,
+            }),
+        );
+        assert!(
+            primary_rx.try_recv().is_err(),
+            "发给已断开客户端的消息不能回退给 0 号主客户端"
+        );
     }
 }

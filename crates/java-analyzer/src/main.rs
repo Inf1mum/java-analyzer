@@ -14,13 +14,16 @@ mod library_files;
 mod library_snapshot;
 mod library_usages;
 mod lsp_ext;
+mod platform;
 mod project_classpath;
 mod proto;
 mod task_pool;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use lsp_server::Connection;
 use lsp_types as lsp;
@@ -38,6 +41,8 @@ java-analyzer - Java 语言服务器
 
 用法:
   java-analyzer [lsp]                 在标准输入输出上运行语言服务器
+  java-analyzer --shared              多窗口共享模式：各窗口把标准输入输出转发给同一个独立后台
+                                      分析进程（首个窗口按需启动，daemon 脱离窗口进程组）
   java-analyzer dap                   在标准输入输出上运行调试适配器（Debug Adapter Protocol）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
@@ -53,6 +58,9 @@ java-analyzer - Java 语言服务器
 环境变量:
   JA_LOG   日志过滤（tracing 语法，例如 `info` 或 `java_analyzer=debug`），日志写到标准错误
   LANG     命令行输出的语言：以 `zh` 开头时输出中文，否则输出英文（也看 LC_ALL / LC_MESSAGES）
+  JAVA_ANALYZER_SOCKET            共享 daemon 的 Unix socket 路径（所在目录必须为本人 0700）或
+                                  Windows 命名管道名；默认每个用户、每个版本各一个
+  JAVA_ANALYZER_IDLE_TIMEOUT_MS   共享 daemon 在最后一个窗口断开后保留工程的毫秒数（默认 30000）
 ";
 
 const USAGE_EN: &str = "\
@@ -60,6 +68,8 @@ java-analyzer - a Java language server
 
 Usage:
   java-analyzer [lsp]                 run the language server over stdio
+  java-analyzer --shared              share one analysis daemon between windows: each window
+                                      forwards stdin/stdout to it (started detached on demand)
   java-analyzer dap                   run the debug adapter (Debug Adapter Protocol) over stdio
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
@@ -77,6 +87,11 @@ Environment:
   JA_LOG   log filter (tracing syntax, e.g. `info` or `java_analyzer=debug`); logs go to stderr
   LANG     language of command-line output: Chinese when it starts with `zh`, English otherwise
            (LC_ALL / LC_MESSAGES are honored too)
+  JAVA_ANALYZER_SOCKET            Unix socket path of the shared daemon (its directory must be owned
+                                  by the current user with mode 0700), or the named pipe on Windows;
+                                  by default each user and each version has its own
+  JAVA_ANALYZER_IDLE_TIMEOUT_MS   how long the shared daemon keeps a project after the last window
+                                  disconnects, in milliseconds (default 30000)
 ";
 
 fn usage() -> &'static str {
@@ -174,9 +189,12 @@ fn main() {
         Some("dap") => base_db::Lang::En,
         _ => base_db::Lang::Zh,
     };
-    base_db::set_lang(lang_from_env(fallback));
+    base_db::set_default_lang(lang_from_env(fallback));
     let result = match args.first().map(String::as_str) {
         None | Some("lsp") => run_server(),
+        Some("--shared") => run_shared(),
+        // 内部参数：由 --shared 的第一个进程拉起，不直接面向用户
+        Some("--daemon") => run_daemon_process(),
         Some("dap") => dap::run_stdio(),
         Some("--version") | Some("-V") => {
             println!("java-analyzer {}", env!("CARGO_PKG_VERSION"));
@@ -226,9 +244,9 @@ fn main() {
     }
 }
 
-/// 工作区的根目录。多根工作区的每个文件夹各自作为一个根导入。
+/// 客户端声明的工作区根目录。多根工作区的每个文件夹各自作为一个根导入。
 #[allow(deprecated)] // `root_uri` 已被 `workspace_folders` 取代，但旧客户端只发前者
-fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+pub(crate) fn declared_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = params
         .workspace_folders
         .iter()
@@ -243,14 +261,20 @@ fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
                 .and_then(|uri| uri.to_file_path().ok()),
         );
     }
-    if roots.is_empty() {
-        roots.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    }
     roots.dedup();
     roots
 }
 
-fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
+/// 同 [`declared_roots`]，客户端没有声明时用当前目录。
+fn workspace_roots(params: &lsp::InitializeParams) -> Vec<PathBuf> {
+    let mut roots = declared_roots(params);
+    if roots.is_empty() {
+        roots.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    }
+    roots
+}
+
+pub(crate) fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
     let legend = lsp::SemanticTokensLegend {
         token_types: proto::TOKEN_TYPES
             .iter()
@@ -440,19 +464,23 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
     Ok(value)
 }
 
-/// 让 rayon 的每个工作线程整理一次自己的 mimalloc 堆，尽量把空闲页还给系统。
+/// 让当前线程、rayon 工作线程和普通线程池的工作线程各整理一次自己的 mimalloc 堆，
+/// 尽量把空闲页还给系统。
 ///
 /// 导入时类路径和源码由 rayon 线程并行读取，之后这些线程可能长时间闲着。它们堆里的空闲页和
 /// 别的线程释放回来的块，有一部分要等线程自己再分配时才会回收，在那之前一直算在常驻内存里，
 /// 重新导入之后还会更多。异步执行，不等各线程做完。
-pub(crate) fn release_idle_worker_memory() {
+pub(crate) fn release_idle_worker_memory(pool: &crate::task_pool::TaskPool) {
     extern "C" {
         fn mi_collect(force: bool);
     }
+    // 当前（主）线程也可能释放了旧结果，它自己的堆也要整理。
+    unsafe { mi_collect(true) };
     rayon::spawn_broadcast(|_| unsafe { mi_collect(true) });
+    pool.broadcast(|| Box::new(|| unsafe { mi_collect(true) }));
 }
 
-fn run_server() -> anyhow::Result<()> {
+fn configure_mimalloc_purge_delay() {
     // 索引后工作线程可能直接空闲，等不到下一次分配触发延迟回收。
     // 缩短 mimalloc 的回收延迟，保留 MIMALLOC_PURGE_DELAY 的显式设置。
     extern "C" {
@@ -460,6 +488,10 @@ fn run_server() -> anyhow::Result<()> {
     }
     const PURGE_DELAY: std::ffi::c_int = 15; // mi_option_purge_delay，单位毫秒
     unsafe { mi_option_set_default(PURGE_DELAY, 1) };
+}
+
+fn run_server() -> anyhow::Result<()> {
+    configure_mimalloc_purge_delay();
 
     let (connection, io_threads) = Connection::stdio();
     serve(connection)?;
@@ -467,8 +499,78 @@ fn run_server() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 在一条已建立的连接上完成握手并运行主循环，直到客户端发来 `exit`。
+/// 独立 daemon 在所有窗口断开后保留工程的默认时间。
+const DEFAULT_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn daemon_idle_timeout() -> Duration {
+    std::env::var("JAVA_ANALYZER_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_DAEMON_IDLE_TIMEOUT)
+}
+
+/// `--shared`：多个窗口共用一个独立 daemon。
+///
+/// 每个窗口的 `--shared` 进程都只做 proxy：连上已有 daemon 就把 stdin/stdout 原样转发。
+/// 还没有 daemon 时，先拉起脱离本窗口的 `--daemon`，再把本进程变成 proxy，这样窗口关闭
+/// （编辑器会向进程组发信号，或者结束整个进程树）不会影响 daemon 和其他窗口。
+fn run_shared() -> anyhow::Result<()> {
+    let endpoint = platform::endpoint()?;
+    // 先立即探一次：没有 daemon 时不要先等重试，直接拉起独立 daemon。
+    if let Ok(stream) = platform::connect_once(&endpoint) {
+        return transport::run_proxy(stream);
+    }
+    platform::spawn_detached_daemon()?;
+    // daemon 绑定 IPC 端点需要一点时间（进程启动 + 导入基础状态）
+    let stream = platform::connect_retry(&endpoint)?;
+    transport::run_proxy(stream)
+}
+
+/// `--daemon` 入口：取得 daemon 监听端点后运行，直到空闲超时；已有 daemon 时直接退出。
+fn run_daemon_process() -> anyhow::Result<()> {
+    // 再起一个进程、让父进程立即退出：关窗口的编辑器可能按父子进程树杀进程，
+    // daemon 不能留在窗口的进程树里。
+    platform::prepare_daemon_process()?;
+    let endpoint = platform::endpoint()?;
+    let Some((listener, lock)) = platform::bind_daemon(&endpoint)? else {
+        tracing::info!("已有 java-analyzer daemon 在运行，本次 daemon 启动退出");
+        return Ok(());
+    };
+    // 退出时先删 socket 再释放实例锁（声明顺序决定逆序析构）：反过来会在锁释放后
+    // 才删路径，可能误删刚抢到锁的新 daemon 绑定的 socket。
+    let _lock = lock;
+    let _guard = platform::SocketGuard(endpoint);
+    run_daemon(listener)
+}
+
+/// 独立 daemon：不占用任何窗口的 stdio，所有窗口都通过平台 IPC 接入。
+fn run_daemon(listener: Box<dyn platform::Listener>) -> anyhow::Result<()> {
+    configure_mimalloc_purge_delay();
+    let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
+    let clients: transport::ClientMap = Default::default();
+    transport::spawn_accept(listener, inbound_tx, clients.clone());
+    let config = Config::new(
+        &lsp::ClientCapabilities::default(),
+        &serde_json::Value::Null,
+        None,
+    );
+    let state = GlobalState::new_daemon(config, clients, daemon_idle_timeout());
+    state.run(None, Some(inbound_rx))
+}
+
+/// 在 stdio 主连接上完成握手并运行主循环，直到客户端发来 `exit`。
 fn serve(connection: Connection) -> anyhow::Result<()> {
+    serve_with(connection, None, Default::default())
+}
+
+/// 按给定主连接与共享客户端运行握手和主循环（共享 daemon 下主连接为 `None`）。
+fn serve_with(
+    connection: Connection,
+    inbound_rx: Option<crossbeam_channel::Receiver<transport::Inbound>>,
+    clients: transport::ClientMap,
+) -> anyhow::Result<()> {
     let (id, params) = connection.initialize_start()?;
     let raw_caps = params
         .get("capabilities")
@@ -482,7 +584,9 @@ fn serve(connection: Connection) -> anyhow::Result<()> {
     );
     config.client_name = params.client_info.as_ref().map(|info| info.name.clone());
     // 界面文案的语言跟随客户端
-    base_db::set_lang(base_db::lang_of_locale(params.locale.as_deref()));
+    let lang = base_db::lang_of_locale(params.locale.as_deref());
+    base_db::set_default_lang(lang);
+    base_db::set_lang(lang);
     let roots = workspace_roots(&params);
     tracing::info!("工作区根目录: {roots:?}");
 
@@ -492,6 +596,6 @@ fn serve(connection: Connection) -> anyhow::Result<()> {
     });
     connection.initialize_finish(id, result)?;
 
-    let state = GlobalState::new(connection.sender.clone(), config, roots);
-    state.run(connection)
+    let state = GlobalState::new(connection.sender.clone(), config, roots, clients);
+    state.run(Some(connection), inbound_rx)
 }

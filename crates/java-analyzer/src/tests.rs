@@ -99,7 +99,19 @@ impl Client {
             next_id: 0,
             notifications: Vec::new(),
         };
-        let result = client.request_raw(
+        client.handshake(root, capabilities, options, locale);
+        client
+    }
+
+    /// 走 `initialize` 握手并发送 `initialized`。
+    fn handshake(
+        &mut self,
+        root: &Path,
+        capabilities: Value,
+        options: Value,
+        locale: Option<&str>,
+    ) {
+        let result = self.request_raw(
             "initialize",
             json!({
                 "processId": null,
@@ -134,8 +146,7 @@ impl Client {
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
-        client.notify_raw("initialized", json!({}));
-        client
+        self.notify_raw("initialized", json!({}));
     }
 
     fn notify_raw(&self, method: &str, params: Value) {
@@ -263,12 +274,131 @@ impl Client {
         }
     }
 
+    /// 发 `shutdown` + `exit`。只有单客户端模式下才由自己 join 服务器线程。
     fn shutdown(mut self) {
         let result = self.request_raw(lsp_types::request::Shutdown::METHOD, Value::Null);
         assert!(result.is_null());
         self.notify_raw(lsp_types::notification::Exit::METHOD, Value::Null);
-        let server = self.server.take().unwrap();
-        server
+        if let Some(server) = self.server.take() {
+            server
+                .join()
+                .expect("服务器线程 panic")
+                .expect("服务器以错误退出");
+        }
+    }
+}
+
+/// 共享多窗口模式的测试环境：一个内存 daemon，可接入多个“窗口”。
+struct SharedDaemon {
+    clients: crate::transport::ClientMap,
+    inbound: crossbeam_channel::Sender<crate::transport::Inbound>,
+    server: Option<JoinHandle<anyhow::Result<()>>>,
+    next_client: std::cell::Cell<u64>,
+}
+
+impl SharedDaemon {
+    /// 启动 daemon 并接入主窗口（0 号客户端，对应 stdio 连接）。
+    fn start(root: &Path) -> (Client, SharedDaemon) {
+        Self::start_with_options(root, Value::Null)
+    }
+
+    /// 以指定的主窗口 initializationOptions 启动 stdio+shared daemon。
+    fn start_with_options(root: &Path, options: Value) -> (Client, SharedDaemon) {
+        let (server_side, client_side) = Connection::memory();
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
+        let clients: crate::transport::ClientMap = Default::default();
+        let server_clients = clients.clone();
+        let server = std::thread::spawn(move || {
+            crate::serve_with(server_side, Some(inbound_rx), server_clients)
+        });
+        let mut primary = Client {
+            connection: client_side,
+            server: None,
+            next_id: 0,
+            notifications: Vec::new(),
+        };
+        primary.handshake(root, json!({}), options, None);
+        (
+            primary,
+            SharedDaemon {
+                clients,
+                inbound: inbound_tx,
+                server: Some(server),
+                next_client: std::cell::Cell::new(1),
+            },
+        )
+    }
+
+    /// 启动独立 daemon（没有 stdio 主客户端，所有窗口都由 `connect` 接入）。
+    fn start_detached(idle_timeout: Duration) -> SharedDaemon {
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
+        let clients: crate::transport::ClientMap = Default::default();
+        let server_clients = clients.clone();
+        let server = std::thread::spawn(move || {
+            let config = crate::config::Config::new(&Default::default(), &Value::Null, None);
+            crate::global_state::GlobalState::new_daemon(config, server_clients, idle_timeout)
+                .run(None, Some(inbound_rx))
+        });
+        SharedDaemon {
+            clients,
+            inbound: inbound_tx,
+            server: Some(server),
+            next_client: std::cell::Cell::new(1),
+        }
+    }
+
+    /// 连接一个新的共享窗口（等价于 daemon socket 上多一条连接）。
+    fn connect(&self, root: &Path) -> Client {
+        self.connect_with(root, json!({}), Value::Null, None)
+    }
+
+    /// 接入一条底层连接但不发送 initialize：模拟已连上 socket、还没完成握手的窗口。
+    fn attach_uninitialized(&self) -> Connection {
+        let id = crate::transport::ClientId(self.next_client.get());
+        self.next_client.set(self.next_client.get() + 1);
+        let (server_side, client_side) = Connection::memory();
+        let Connection { sender, receiver } = server_side;
+        self.clients.lock().unwrap().insert(id, sender);
+        let inbound = self.inbound.clone();
+        let clients = self.clients.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = receiver.recv() {
+                if inbound
+                    .send(crate::transport::Inbound::Message(id, message))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = inbound.send(crate::transport::Inbound::Closed(id));
+            clients.lock().unwrap().remove(&id);
+        });
+        client_side
+    }
+
+    /// 连接一个带自己 capabilities / initializationOptions / locale 的窗口。
+    fn connect_with(
+        &self,
+        root: &Path,
+        capabilities: Value,
+        options: Value,
+        locale: Option<&str>,
+    ) -> Client {
+        let client_side = self.attach_uninitialized();
+        let mut client = Client {
+            connection: client_side,
+            server: None,
+            next_id: 0,
+            notifications: Vec::new(),
+        };
+        client.handshake(root, capabilities, options, locale);
+        client
+    }
+
+    fn join(mut self) {
+        self.server
+            .take()
+            .unwrap()
             .join()
             .expect("服务器线程 panic")
             .expect("服务器以错误退出");
@@ -7523,7 +7653,7 @@ fn references_locations_are_unchanged_for_lombok_accessors() {
 /// 搜完就卸掉，之后的 `sources` 搜索和从前一样。
 #[test]
 fn find_usages_in_libraries_searches_unopened_library_classes() {
-    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/consumer.jar\"]\n";
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/api-sources.jar\", \"../lib/consumer.jar\", \"../lib/consumer-sources.jar\"]\n";
     let main = "package app;\n\nimport api.Same;\n\nclass Main {\n    int run() {\n        return Same.id();\n    }\n}\n";
     let api_src =
         "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
@@ -7611,6 +7741,81 @@ fn find_usages_in_libraries_searches_unopened_library_classes() {
         .iter()
         .all(|n| n.method != "textDocument/publishDiagnostics"
             || !n.params.to_string().contains("Consumer.java")));
+}
+
+/// 依赖库没有源码包、需要反编译时，`scope: "all"` 的后台计划在 rayon 线程上生成桩文件；
+/// 桩文件里的界面文案必须跟发起搜索的客户端语言一致，不能落到线程默认的中文。
+#[test]
+fn library_usage_stubs_follow_client_locale() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/consumer.jar\"]\n";
+    let main = "package app;\n\nimport api.Same;\n\nclass Main {\n    int run() {\n        return Same.id();\n    }\n}\n";
+    let api_src =
+        "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
+    let consumer_src = "package lib;\n\nimport api.Same;\n\npublic class Consumer {\n    public static int twice() {\n        return Same.id() * 2;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+        ("build/api/Same.java", api_src),
+        ("build/lib/Consumer.java", consumer_src),
+    ]);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(&javac)
+        .current_dir(project.path("build"))
+        .args([
+            "-g",
+            "-parameters",
+            "-d",
+            "classes",
+            "api/Same.java",
+            "lib/Consumer.java",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let api = std::fs::read(project.path("build/classes/api/Same.class")).unwrap();
+    let consumer = std::fs::read(project.path("build/classes/lib/Consumer.class")).unwrap();
+    write_jar(&project.path("lib/api.jar"), &[("api/Same.class", api)]);
+    write_jar(
+        &project.path("lib/consumer.jar"),
+        &[("lib/Consumer.class", consumer)],
+    );
+    let capabilities = json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } });
+    let options = json!({ "downloadSources": false, "decompiler": true });
+    let mut client = Client::start_with_locale(&project.root, capabilities, options, Some("en"));
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let all = client.request_raw(
+        "java-analyzer/findUsages",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(main, "id()", 0, 0),
+            "scope": "all",
+            "includeDeclaration": false,
+        }),
+    );
+    let consumer = all["usages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|usage| {
+            let uri = usage["location"]["uri"].as_str()?;
+            uri.ends_with("/Consumer.java").then_some(uri)
+        })
+        .unwrap_or_else(|| panic!("没有找到 Consumer 库用法: {all}"));
+    let path = Url::parse(consumer).unwrap().to_file_path().unwrap();
+    let stub = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        stub.contains("Generated by java-analyzer from the class file"),
+        "{stub}"
+    );
+    assert!(!stub.contains("由 java-analyzer"), "{stub}");
+    client.shutdown();
 }
 
 /// `java-analyzer/findUsages`：字段的读、写、复合赋值和 `++` 带上访问方式，
@@ -9384,4 +9589,1111 @@ class CatchCase {
     assert_eq!(compile_run(&rewritten), baseline);
     assert_eq!(compile_run(&propagated), baseline);
     assert_eq!(compile_run(&handled), baseline);
+}
+
+/// 共享模式下第二个窗口接入后，在主窗口文件里查 Greeter 的 definition 参数。
+fn main_greeter_definition_params(project: &TempProject) -> Value {
+    json!({
+        "textDocument": { "uri": project.url("src/app/Main.java") },
+        "position": position_of(MAIN, "Greeter greeter", 0, 1),
+    })
+}
+
+#[test]
+fn secondary_shutdown_does_not_affect_other_windows() {
+    let project = manual_project();
+    let (mut primary, shared) = SharedDaemon::start(&project.root);
+    let main_url = project.url("src/app/Main.java");
+    primary.open(&main_url, MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    let mut secondary = shared.connect(&project.root);
+    let params = main_greeter_definition_params(&project);
+    let result = secondary.request_raw("textDocument/definition", params.clone());
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "secondary definition: {result}"
+    );
+
+    // 第二个窗口自己 shutdown+exit：不能污染其他窗口
+    secondary.shutdown();
+    let result = primary.request_raw("textDocument/definition", params);
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "secondary shutdown 后 primary 的请求被拒绝: {result}"
+    );
+
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn primary_exit_keeps_shared_window_working() {
+    let project = manual_project();
+    let (mut primary, shared) = SharedDaemon::start(&project.root);
+    let main_url = project.url("src/app/Main.java");
+    primary.open(&main_url, MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    let mut secondary = shared.connect(&project.root);
+    let params = main_greeter_definition_params(&project);
+
+    // 主窗口退出（shutdown + exit）：共享窗口还在，daemon 应继续服务
+    primary.shutdown();
+    let result = secondary.request_raw("textDocument/definition", params);
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "primary 退出后 secondary definition: {result}"
+    );
+
+    secondary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn single_client_shutdown_still_rejects_later_requests() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    // 原 stdio 单客户端语义不变：shutdown 之后自己的请求被拒绝
+    let shutdown = client.send_request(lsp_types::request::Shutdown::METHOD, Value::Null);
+    let response = client.wait_response(&shutdown);
+    assert!(response.error.is_none(), "shutdown 响应: {response:?}");
+
+    let id = client.send_request(
+        "textDocument/definition",
+        main_greeter_definition_params(&project),
+    );
+    let response = client.wait_response(&id);
+    let error = response.error.expect("shutdown 之后请求应被拒绝");
+    assert_eq!(error.message, "The server is shutting down", "{error:?}");
+
+    client.notify_raw(lsp_types::notification::Exit::METHOD, Value::Null);
+    let server = client.server.take().unwrap();
+    server
+        .join()
+        .expect("服务器线程 panic")
+        .expect("服务器以错误退出");
+}
+
+fn workspace_symbol_names(client: &mut Client, query: &str) -> Vec<String> {
+    client
+        .request_raw("workspace/symbol", json!({ "query": query }))
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|symbol| symbol["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn closing_last_window_of_project_unloads_its_files() {
+    let project_a = manual_project();
+    let project_b = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/UniqueBClass.java",
+            "package app;\n\npublic class UniqueBClass {\n}\n",
+        ),
+    ]);
+    let (mut primary, shared) = SharedDaemon::start(&project_a.root);
+    primary.open(&project_a.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut primary, &project_a);
+
+    let secondary = shared.connect(&project_b.root);
+    let mut loaded_b = false;
+    for _ in polling() {
+        if workspace_symbol_names(&mut primary, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            loaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded_b, "第二个工程没有导入完成");
+
+    // 最后一个引用 B 的窗口断开：B 的根卸载，剩余工程重新导入
+    secondary.shutdown();
+    let mut unloaded_b = false;
+    for _ in polling() {
+        if !workspace_symbol_names(&mut primary, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            unloaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(unloaded_b, "关闭窗口后 B 的符号仍然存在，工程没有卸载");
+
+    let result = primary.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project_a),
+    );
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "卸载 B 后 A 的跳转: {result}"
+    );
+
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn closing_one_of_two_windows_sharing_root_keeps_project_loaded() {
+    let project = manual_project();
+    let (mut primary, shared) = SharedDaemon::start(&project.root);
+    primary.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    let mut secondary = shared.connect(&project.root);
+    wait_until_loaded(&mut secondary, &project);
+    secondary.shutdown();
+
+    // A 仍被主窗口引用：不卸载，跳转和符号都还在
+    let result = primary.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project),
+    );
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "关闭共享同一根的窗口后 primary 的跳转: {result}"
+    );
+    assert!(workspace_symbol_names(&mut primary, "Greeter")
+        .iter()
+        .any(|name| name == "Greeter"));
+
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn did_change_workspace_folders_unloads_removed_root() {
+    let project_a = manual_project();
+    let project_b = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/UniqueBClass.java",
+            "package app;\n\npublic class UniqueBClass {\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project_a.root, json!({}));
+    client.open(&project_a.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project_a);
+
+    client.notify_raw(
+        lsp_types::notification::DidChangeWorkspaceFolders::METHOD,
+        json!({ "event": { "added": [{ "uri": project_b.url(""), "name": "b" }], "removed": [] } }),
+    );
+    let mut loaded_b = false;
+    for _ in polling() {
+        if workspace_symbol_names(&mut client, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            loaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded_b, "动态添加的根没有导入完成");
+
+    client.notify_raw(
+        lsp_types::notification::DidChangeWorkspaceFolders::METHOD,
+        json!({ "event": { "added": [], "removed": [{ "uri": project_b.url(""), "name": "b" }] } }),
+    );
+    let mut unloaded_b = false;
+    for _ in polling() {
+        if !workspace_symbol_names(&mut client, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+        {
+            unloaded_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(unloaded_b, "移除根后 B 的符号仍然存在");
+
+    let result = client.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project_a),
+    );
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "移除 B 根后 A 的跳转: {result}"
+    );
+    client.shutdown();
+}
+
+const RENAME_UTIL_DISK: &str =
+    "package app;\n\npublic class Util {\n    void oldMethod() {\n    }\n}\n";
+const RENAME_UTIL_UNSAVED: &str = "package app;\n\npublic class Util {\n    // unsaved line 1\n    // unsaved line 2\n    void oldMethod() {\n    }\n\n    void unsavedOnly() {\n    }\n}\n";
+const RENAME_USE: &str = "package app;\n\npublic class Use {\n    void run() {\n        Util util = new Util();\n        util.oldMethod();\n    }\n}\n";
+const RENAME_DISK_ONLY: &str = "package app;\n\npublic class DiskOnly {\n}\n";
+
+fn shared_rename_project() -> TempProject {
+    TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Util.java", RENAME_UTIL_DISK),
+        ("src/app/Use.java", RENAME_USE),
+        ("src/app/DiskOnly.java", RENAME_DISK_ONLY),
+    ])
+}
+
+fn wait_for_client_count(shared: &SharedDaemon, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if shared.clients.lock().unwrap().len() == expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("daemon 客户端数量没有变成 {expected}");
+}
+
+fn wait_until_symbol_absent(client: &mut Client, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if !workspace_symbol_names(client, name)
+            .iter()
+            .any(|symbol| symbol == name)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("符号 {name} 在 15 秒内没有消失");
+}
+
+/// 等到工程导入完成：没被任何窗口打开的磁盘文件里的类也能被工作区符号查到。
+fn wait_until_disk_only_loaded(client: &mut Client) {
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(client, "DiskOnly")
+            .iter()
+            .any(|symbol| symbol == "DiskOnly")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded, "工程导入没有完成");
+    assert!(
+        workspace_symbol_names(client, "unsavedOnly")
+            .iter()
+            .any(|symbol| symbol == "unsavedOnly"),
+        "A 的未保存文本没有进入分析层"
+    );
+}
+
+/// 一个窗口带着未保存文本离开（没有 didClose）后，另一个窗口的重命名要按磁盘内容算位置。
+fn assert_rename_after_window_leaves(leave: fn(Client)) {
+    let project = shared_rename_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let a = daemon.connect(&project.root);
+    let mut b = daemon.connect(&project.root);
+    let use_url = project.url("src/app/Use.java");
+    let util_url = project.url("src/app/Util.java");
+    b.open(&use_url, RENAME_USE);
+    a.open(&util_url, RENAME_UTIL_UNSAVED);
+
+    wait_until_disk_only_loaded(&mut b);
+
+    leave(a);
+    wait_for_client_count(&daemon, 1);
+    wait_until_symbol_absent(&mut b, "unsavedOnly");
+
+    let edit = b.request_raw(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": use_url },
+            "position": position_of(RENAME_USE, "oldMethod()", 0, 1),
+            "newName": "newMethod",
+        }),
+    );
+    let changes = edit["changes"]
+        .as_object()
+        .unwrap_or_else(|| panic!("rename 没有返回 changes: {edit}"));
+    let use_edits = changes
+        .get(use_url.as_str())
+        .unwrap_or_else(|| panic!("rename 缺少 Use.java 的编辑: {edit}"));
+    let util_edits = changes
+        .get(util_url.as_str())
+        .unwrap_or_else(|| panic!("rename 缺少 Util.java 的编辑: {edit}"));
+    let updated_use = apply_lsp_edits(RENAME_USE, use_edits);
+    let updated_util = apply_lsp_edits(RENAME_UTIL_DISK, util_edits);
+    assert!(
+        updated_use.contains("util.newMethod();"),
+        "Use.java 没有改到调用: {updated_use}\n{edit}"
+    );
+    assert!(
+        updated_util.contains("void newMethod()"),
+        "Util.java 按旧未保存文本算错了位置: {updated_util}\n{edit}"
+    );
+
+    b.shutdown();
+    daemon.join();
+}
+
+fn drop_client(client: Client) {
+    drop(client);
+}
+
+fn shutdown_client(client: Client) {
+    client.shutdown();
+}
+
+/// 窗口被直接杀掉（连接断开、没有 didClose）后，未保存文本不能继续影响别的窗口。
+#[test]
+fn disconnected_window_unsaved_text_does_not_shift_other_window_rename() {
+    assert_rename_after_window_leaves(drop_client);
+}
+
+/// 窗口发 `shutdown`/`exit` 但不发 `didClose` 就退出，也不能继续影响别的窗口。
+#[test]
+fn exited_window_unsaved_text_does_not_shift_other_window_rename() {
+    assert_rename_after_window_leaves(shutdown_client);
+}
+
+/// 两个窗口开着同一个文件：一个窗口 didClose 不能丢掉另一个窗口还没保存的文本；
+/// 最后一个窗口也关闭后才回到磁盘内容。
+#[test]
+fn closing_file_in_one_window_keeps_other_windows_unsaved_text() {
+    let project = shared_rename_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut a = daemon.connect(&project.root);
+    let mut b = daemon.connect(&project.root);
+    let util_url = project.url("src/app/Util.java");
+    a.open(&util_url, RENAME_UTIL_UNSAVED);
+    b.open(&util_url, RENAME_UTIL_UNSAVED);
+
+    wait_until_disk_only_loaded(&mut b);
+
+    a.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": util_url } }),
+    );
+    // 同一个连接上的后续请求排在 didClose 之后，等它返回就说明 didClose 已处理。
+    let _ = a.request_raw("workspace/symbol", json!({ "query": "unsavedOnly" }));
+    assert!(
+        workspace_symbol_names(&mut b, "unsavedOnly")
+            .iter()
+            .any(|symbol| symbol == "unsavedOnly"),
+        "A 关闭文件后把 B 的未保存文本也清掉了"
+    );
+
+    b.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": util_url } }),
+    );
+    let _ = b.request_raw("workspace/symbol", json!({ "query": "unsavedOnly" }));
+    wait_until_symbol_absent(&mut b, "unsavedOnly");
+
+    a.shutdown();
+    b.shutdown();
+    daemon.join();
+}
+
+// ---------------------------------------------------------------------------
+// 独立 daemon：每个窗口自己的初始化选项/能力/语言，空闲退出与重连
+// ---------------------------------------------------------------------------
+
+fn wait_clients_empty(shared: &SharedDaemon) {
+    for () in polling() {
+        if shared.clients.lock().unwrap().is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("daemon 客户端迟迟没有全部断开");
+}
+
+fn code_lens_commands(client: &mut Client, url: &Url) -> Vec<String> {
+    let lenses = client.request_raw(
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    lenses
+        .as_array()
+        .unwrap_or_else(|| panic!("codeLens 不是数组: {lenses}"))
+        .iter()
+        .map(|lens| {
+            let resolved = client.request_raw("codeLens/resolve", lens.clone());
+            resolved["command"]["command"]
+                .as_str()
+                .unwrap_or_else(|| panic!("codeLens 没有 command: {resolved}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn daemon_gives_each_window_its_own_options_and_capabilities() {
+    let project = manual_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut primary = daemon.connect_with(
+        &project.root,
+        json!({
+            "textDocument": { "completion": { "completionItem": { "snippetSupport": false } } },
+        }),
+        json!({ "codeLens": { "command": "primary.showLocations" } }),
+        None,
+    );
+    let mut secondary = daemon.connect_with(
+        &project.root,
+        json!({
+            "textDocument": { "completion": { "completionItem": { "snippetSupport": true } } },
+        }),
+        json!({ "codeLens": { "command": "secondary.showLocations" } }),
+        None,
+    );
+
+    let main_url = project.url("src/app/Main.java");
+    primary.open(&main_url, MAIN);
+    wait_until_loaded(&mut primary, &project);
+
+    // 第一个窗口不支持 snippet：补全项用纯文本
+    let primary_items = member_completion_items(&mut primary, &project);
+    let primary_equals = item(&primary_items, "equals");
+    assert_eq!(
+        primary_equals["textEdit"]["newText"], "equals()",
+        "{primary_equals}"
+    );
+    assert_eq!(primary_equals["insertTextFormat"], 1, "{primary_equals}");
+
+    // 第二个窗口自己的 capabilities 支持 snippet：同一个 daemon 返回片段
+    let secondary_items = member_completion_items(&mut secondary, &project);
+    let secondary_equals = item(&secondary_items, "equals");
+    assert_eq!(
+        secondary_equals["textEdit"]["newText"], "equals($0)",
+        "{secondary_equals}"
+    );
+    assert_eq!(
+        secondary_equals["insertTextFormat"], 2,
+        "{secondary_equals}"
+    );
+
+    // 两个窗口各自的 initializationOptions 决定 codeLens 的命令
+    let greeter_url = project.url("src/app/Greeter.java");
+    primary.open(&greeter_url, GREETER);
+    secondary.open(&greeter_url, GREETER);
+    let primary_commands = code_lens_commands(&mut primary, &greeter_url);
+    assert!(
+        primary_commands
+            .iter()
+            .any(|command| command == "primary.showLocations"),
+        "primary codeLens 命令: {primary_commands:?}"
+    );
+    let secondary_commands = code_lens_commands(&mut secondary, &greeter_url);
+    assert!(
+        secondary_commands
+            .iter()
+            .any(|command| command == "secondary.showLocations"),
+        "secondary codeLens 命令: {secondary_commands:?}"
+    );
+    assert!(
+        !primary_commands
+            .iter()
+            .any(|command| command == "secondary.showLocations"),
+        "primary 不应看到 secondary 的选项: {primary_commands:?}"
+    );
+
+    secondary.shutdown();
+    primary.shutdown();
+    daemon.join();
+}
+
+#[test]
+fn daemon_keeps_each_windows_language_for_responses() {
+    let project = manual_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let caps = json!({ "textDocument": { "diagnostic": {} } });
+    let mut primary = daemon.connect_with(&project.root, caps.clone(), Value::Null, Some("en"));
+    let mut secondary = daemon.connect_with(&project.root, caps, Value::Null, Some("zh-cn"));
+
+    let main_url = project.url("src/app/Main.java");
+    primary.open(&main_url, MAIN_WITH_ERROR);
+    wait_until_loaded(&mut primary, &project);
+    secondary.open(&main_url, MAIN_WITH_ERROR);
+
+    let pull = |client: &mut Client| -> Vec<String> {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": main_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("诊断结果不对: {report}"))
+            .iter()
+            .filter_map(|item| item["message"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let english = pull(&mut primary);
+    assert!(!english.is_empty(), "英文窗口没有诊断");
+    assert!(
+        english.iter().all(|message| message.is_ascii()),
+        "英文窗口收到了非英文诊断: {english:?}"
+    );
+
+    let chinese = pull(&mut secondary);
+    assert!(!chinese.is_empty(), "中文窗口没有诊断");
+    assert!(
+        chinese.iter().any(|message| !message.is_ascii()),
+        "中文窗口的诊断没有本地化: {chinese:?}"
+    );
+
+    // 中文窗口请求之后，英文窗口仍然拿英文
+    let english_again = pull(&mut primary);
+    assert!(
+        english_again.iter().all(|message| message.is_ascii()),
+        "英文窗口被中文窗口污染: {english_again:?}"
+    );
+
+    secondary.shutdown();
+    primary.shutdown();
+    daemon.join();
+}
+
+#[test]
+fn daemon_reloads_when_new_engine_has_different_encoding() {
+    let gbk_text = "package app;\n\npublic class Chinese {\n    public void 问候() {}\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Chinese.java", ""),
+    ]);
+    let gbk = vfs::encoding_for_label("GBK").unwrap();
+    let (gbk_bytes, _, _) = gbk.encode(gbk_text);
+    std::fs::write(project.path("src/app/Chinese.java"), &gbk_bytes).unwrap();
+
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut primary =
+        daemon.connect_with(&project.root, json!({}), json!({ "encoding": "GBK" }), None);
+    let mut secondary = daemon.connect_with(
+        &project.root,
+        json!({}),
+        json!({ "encoding": "UTF-8" }),
+        None,
+    );
+
+    // 引擎窗口（primary）按 GBK 导入，GBK 源文件里的中文方法名能查出来。
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded, "GBK 引擎没有按 GBK 导入中文标识符");
+
+    // 第一个窗口关闭；剩下的窗口变成引擎，自己的 UTF-8 选项必须触发重新导入。
+    let primary_id = crate::transport::ClientId(1);
+    primary.shutdown();
+    for () in polling() {
+        if !daemon.clients.lock().unwrap().contains_key(&primary_id) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut reloaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut secondary, "问候").is_empty() {
+            reloaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reloaded, "新引擎的编码选项没有触发工程重新导入");
+
+    // 新引擎自己改回 GBK：因为它是引擎，改配置也要触发重新导入。
+    secondary.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "java-analyzer": { "encoding": "GBK" } } }),
+    );
+    let mut restored = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut secondary, "问候")
+            .iter()
+            .any(|name| name == "问候")
+        {
+            restored = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(restored, "引擎窗口改 encoding 后工程没有重新导入");
+
+    secondary.shutdown();
+    daemon.join();
+}
+
+#[test]
+fn uninitialized_window_does_not_block_engine_handoff() {
+    // 与 daemon_reloads_when_new_engine_has_different_encoding 相同的 GBK 工程：
+    // 引擎窗口退出时，另一个已初始化的 UTF-8 窗口应接管引擎并重新导入；
+    // 同时存在的“已连接但未 initialize”窗口不能抢先成为引擎，否则不会重载。
+    let gbk_text = "package app;\n\npublic class Chinese {\n    public void 问候() {}\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Chinese.java", ""),
+    ]);
+    let gbk = vfs::encoding_for_label("GBK").unwrap();
+    let (gbk_bytes, _, _) = gbk.encode(gbk_text);
+    std::fs::write(project.path("src/app/Chinese.java"), &gbk_bytes).unwrap();
+
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut primary =
+        daemon.connect_with(&project.root, json!({}), json!({ "encoding": "GBK" }), None);
+    // 已连上但还没 initialize 的窗口，排在 primary 之后、secondary 之前。
+    let uninitialized = daemon.attach_uninitialized();
+    let mut secondary = daemon.connect_with(
+        &project.root,
+        json!({}),
+        json!({ "encoding": "UTF-8" }),
+        None,
+    );
+
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(loaded, "GBK 引擎没有按 GBK 导入中文标识符");
+
+    let primary_id = crate::transport::ClientId(1);
+    primary.shutdown();
+    for () in polling() {
+        if !daemon.clients.lock().unwrap().contains_key(&primary_id) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 未初始化的窗口仍在客户端表里；引擎必须交给已初始化的 secondary 并触发重载。
+    assert!(
+        daemon.clients.lock().unwrap().len() >= 2,
+        "未初始化窗口或 secondary 被提前移除了"
+    );
+    let mut reloaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut secondary, "问候").is_empty() {
+            reloaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        reloaded,
+        "未初始化窗口拦住了引擎交接，新引擎的 UTF-8 没有触发重新导入"
+    );
+
+    drop(uninitialized);
+    secondary.shutdown();
+    daemon.join();
+}
+
+#[test]
+fn daemon_stays_alive_until_idle_timeout_after_last_window_leaves() {
+    let project = manual_project();
+    let idle = Duration::from_millis(600);
+    let daemon = SharedDaemon::start_detached(idle);
+    let mut first = daemon.connect(&project.root);
+    first.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut first, &project);
+    first.shutdown();
+    wait_clients_empty(&daemon);
+
+    // 空闲计时还没到：新窗口仍能接入并复用已导入的工程
+    std::thread::sleep(Duration::from_millis(100));
+    let mut second = daemon.connect(&project.root);
+    let result = second.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project),
+    );
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "空闲期内重连的跳转: {result}"
+    );
+
+    // 有窗口在线时，即使超过空闲时间 daemon 也不能退出
+    std::thread::sleep(idle + Duration::from_millis(250));
+    let result = second.request_raw(
+        "textDocument/definition",
+        main_greeter_definition_params(&project),
+    );
+    assert!(
+        result
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty()),
+        "超过空闲时间但仍有窗口时 daemon 不应退出: {result}"
+    );
+
+    second.shutdown();
+    wait_clients_empty(&daemon);
+    let empty_at = Instant::now();
+    daemon.join();
+    let waited = empty_at.elapsed();
+    assert!(
+        waited >= Duration::from_millis(300),
+        "最后一个窗口断开后没有等待空闲时间就退出: {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(5),
+        "daemon 空闲后迟迟不退出: {waited:?}"
+    );
+}
+
+#[test]
+fn daemon_replaces_project_when_reconnected_to_a_different_root_after_idle() {
+    let project_a = manual_project();
+    let project_b = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/UniqueBClass.java",
+            "package app;\n\npublic class UniqueBClass {\n}\n",
+        ),
+    ]);
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut first = daemon.connect(&project_a.root);
+    first.open(&project_a.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut first, &project_a);
+    first.shutdown();
+    wait_clients_empty(&daemon);
+
+    // 空闲保留期间，新窗口声明了另一个根：旧根卸载，新根导入
+    let mut second = daemon.connect(&project_b.root);
+    let mut switched = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut second, "UniqueBClass")
+            .iter()
+            .any(|name| name == "UniqueBClass")
+            && !workspace_symbol_names(&mut second, "Greeter")
+                .iter()
+                .any(|name| name == "Greeter")
+        {
+            switched = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(switched, "空闲重连后没有切换到新工程的根");
+
+    second.shutdown();
+    daemon.join();
+}
+
+#[test]
+fn daemon_continues_and_applies_config_changes_after_engine_window_leaves() {
+    let project = manual_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut primary = daemon.connect_with(
+        &project.root,
+        json!({}),
+        json!({ "codeLens": { "command": "primary.showLocations" } }),
+        None,
+    );
+    let mut secondary = daemon.connect_with(
+        &project.root,
+        json!({}),
+        json!({ "codeLens": { "command": "secondary.showLocations" } }),
+        None,
+    );
+    primary.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut primary, &project);
+    let greeter_url = project.url("src/app/Greeter.java");
+    secondary.open(&greeter_url, GREETER);
+    let before = code_lens_commands(&mut secondary, &greeter_url);
+    assert!(
+        before
+            .iter()
+            .any(|command| command == "secondary.showLocations"),
+        "{before:?}"
+    );
+
+    // 第一个（引擎）窗口退出：剩下的窗口继续服务
+    let primary_id = crate::transport::ClientId(1);
+    primary.shutdown();
+    for () in polling() {
+        if !daemon.clients.lock().unwrap().contains_key(&primary_id) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !daemon.clients.lock().unwrap().contains_key(&primary_id),
+        "primary 没有从 daemon 客户端表移除"
+    );
+
+    // 剩下的窗口仍是独立客户端，可以改自己的配置并继续用新配置
+    secondary.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "java-analyzer": { "codeLens": { "command": "after.engineLeft" } } } }),
+    );
+    let mut updated = false;
+    for () in polling() {
+        let commands = code_lens_commands(&mut secondary, &greeter_url);
+        if commands.iter().any(|command| command == "after.engineLeft") {
+            updated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(updated, "引擎窗口退出后的配置变更没有生效");
+
+    secondary.shutdown();
+    daemon.join();
+}
+
+#[test]
+fn shared_secondary_config_change_does_not_replace_primary_engine() {
+    // 磁盘文件是 GBK 字节：UTF-8 引擎会因非法 UTF-8 按替换字符解码，
+    // 只有按 GBK 解码才能读出中文方法名 `问候`。
+    let text = "package app;\n\npublic class Chinese {\n    public void 问候() {}\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Chinese.java", ""),
+    ]);
+    let gbk = vfs::encoding_for_label("GBK").unwrap();
+    let (gbk_bytes, _, _) = gbk.encode(text);
+    std::fs::write(project.path("src/app/Chinese.java"), &gbk_bytes).unwrap();
+
+    let (mut primary, shared) =
+        SharedDaemon::start_with_options(&project.root, json!({ "encoding": "GBK" }));
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(loaded, "GBK 主窗口没有导入中文标识符");
+
+    // stdio+shared 模式下 secondary 改自己的 encoding，不能覆盖 primary（引擎）的配置
+    let secondary = shared.connect_with(
+        &project.root,
+        json!({}),
+        json!({ "encoding": "UTF-8" }),
+        None,
+    );
+    secondary.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "java-analyzer": { "encoding": "UTF-8" } } }),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候"),
+        "secondary 的配置变更污染了 primary 引擎配置"
+    );
+
+    // primary 自己才是引擎：它改 encoding 必须触发全局工程重新导入
+    primary.notify_raw(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "java-analyzer": { "encoding": "UTF-8" } } }),
+    );
+    let mut reloaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut primary, "问候").is_empty() {
+            reloaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reloaded, "primary 引擎修改 encoding 后没有重新导入");
+
+    secondary.shutdown();
+    primary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn shared_primary_exit_hands_engine_to_secondary() {
+    let text = "package app;\n\npublic class Chinese {\n    public void 问候() {}\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Chinese.java", ""),
+    ]);
+    let gbk = vfs::encoding_for_label("GBK").unwrap();
+    let (gbk_bytes, _, _) = gbk.encode(text);
+    std::fs::write(project.path("src/app/Chinese.java"), &gbk_bytes).unwrap();
+
+    let (mut primary, shared) =
+        SharedDaemon::start_with_options(&project.root, json!({ "encoding": "GBK" }));
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(loaded, "GBK 主窗口没有导入中文标识符");
+
+    let mut secondary = shared.connect_with(
+        &project.root,
+        json!({}),
+        json!({ "encoding": "UTF-8" }),
+        None,
+    );
+    primary.shutdown();
+    // primary 退出后 secondary 接管引擎；它的 UTF-8 选项与旧引擎不同，必须重新导入
+    let mut switched = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut secondary, "问候").is_empty() {
+            switched = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        switched,
+        "stdio+shared 模式下 primary 退出后 secondary 没有接管引擎并按其编码重载"
+    );
+
+    secondary.shutdown();
+    shared.join();
+}
+
+#[test]
+fn daemon_non_engine_root_removal_reloads_with_engine_config() {
+    let chinese = "package app;\n\npublic class Chinese {\n    public void 问候() {}\n}\n";
+    let project_a = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Chinese.java", ""),
+    ]);
+    let gbk = vfs::encoding_for_label("GBK").unwrap();
+    let (gbk_bytes, _, _) = gbk.encode(chinese);
+    std::fs::write(project_a.path("src/app/Chinese.java"), &gbk_bytes).unwrap();
+    let project_b = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/UniqueBClass.java",
+            "package app;\n\npublic class UniqueBClass {\n}\n",
+        ),
+    ]);
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let mut primary = daemon.connect_with(
+        &project_a.root,
+        json!({}),
+        json!({ "encoding": "GBK" }),
+        None,
+    );
+    let secondary = daemon.connect_with(
+        &project_b.root,
+        json!({}),
+        json!({ "encoding": "UTF-8" }),
+        None,
+    );
+
+    // 等双根工程都导入完成
+    let mut loaded = false;
+    for () in polling() {
+        if workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候")
+            && workspace_symbol_names(&mut primary, "UniqueBClass")
+                .iter()
+                .any(|name| name == "UniqueBClass")
+        {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(loaded, "双根工程没有按引擎 GBK 导入完成");
+
+    // secondary 断开导致它的根 B 被卸载并重载剩余根；重载必须继续用 primary 引擎的 GBK，
+    // 不能用正在离开的 secondary 自己的 UTF-8 配置。
+    secondary.shutdown();
+    let mut reloaded = false;
+    for () in polling() {
+        if daemon.clients.lock().unwrap().len() == 1
+            && workspace_symbol_names(&mut primary, "UniqueBClass").is_empty()
+        {
+            reloaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reloaded, "移除 secondary 的根后没有完成重载");
+    assert!(
+        workspace_symbol_names(&mut primary, "问候")
+            .iter()
+            .any(|name| name == "问候"),
+        "非引擎客户端断开后的重载错误地使用了它的 encoding"
+    );
+
+    primary.shutdown();
+    daemon.join();
+}
+
+/// 一个窗口可以打开另一个窗口的工程里的文件：那个工程随它的窗口卸载后，文件还开着，
+/// 编辑器里的文本不能丢。
+#[test]
+fn file_open_in_another_window_survives_unloading_its_project() {
+    let owner_project = manual_project();
+    let other_project = manual_project();
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let owner = daemon.connect(&owner_project.root);
+    let mut other = daemon.connect(&other_project.root);
+    other.open(&other_project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut other, &other_project);
+    let url = owner_project.url("src/app/Main.java");
+    other.open(&url, "package app;\n\nclass Unsaved {}\n");
+
+    drop(owner);
+    wait_for_client_count(&daemon, 1);
+    // 卸载引起的重新导入期间请求可能被取消或推迟，多看几次，每次都要是未保存的文本
+    for _ in 0..20 {
+        let symbols = other.request_raw(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        assert_eq!(symbols[0]["name"], "Unsaved", "{symbols}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(other);
+    daemon.join();
 }

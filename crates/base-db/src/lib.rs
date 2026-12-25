@@ -304,25 +304,39 @@ pub fn line_index(db: &dyn Db, file: SourceFile) -> Arc<LineIndex> {
 // ---------------------------------------------------------------------------
 
 /// 面向用户的文案（诊断、代码操作的名字、提示）用哪种语言。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
     Zh,
     En,
 }
 
-static LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 进程的界面语言：线程没有自己设过时用它。
+static DEFAULT_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// 当前的界面语言。进程级的设置：语言服务器和调试适配器在 `initialize` 时按客户端的
-/// `locale` 定下来（见 [`lang_of_locale`]）。
-pub fn lang() -> Lang {
-    match LANG.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Lang::Zh,
-        _ => Lang::En,
-    }
+thread_local! {
+    static LANG: std::cell::Cell<Option<Lang>> = const { std::cell::Cell::new(None) };
 }
 
+/// 当前线程的界面语言。共享 daemon 里不同窗口可能用不同 `locale`，请求和后台任务
+/// 各自在处理线程上设置自己的语言；没有设置的线程用 [`set_default_lang`] 定下的。
+pub fn lang() -> Lang {
+    LANG.with(|lang| lang.get()).unwrap_or_else(|| {
+        match DEFAULT_LANG.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => Lang::Zh,
+            _ => Lang::En,
+        }
+    })
+}
+
+/// 设置当前线程的界面语言。
 pub fn set_lang(lang: Lang) {
-    LANG.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
+    LANG.with(|current| current.set(Some(lang)));
+}
+
+/// 设置整个进程的界面语言。命令行、调试适配器和标准输入输出上的语言服务器只有一个客户端，
+/// 它们的工作线程（rayon 等）不必逐个设置。
+pub fn set_default_lang(lang: Lang) {
+    DEFAULT_LANG.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 客户端在 `initialize` 里声明的 `locale` 对应的界面语言：`zh` 开头的用中文，其余（包括没有声明的）
@@ -343,6 +357,40 @@ macro_rules! tr {
             $crate::Lang::Zh => format!($zh $(, $arg)*),
             $crate::Lang::En => format!($en $(, $arg)*),
         }
+    };
+}
+
+/// 同一条文案的中文和英文两份，供不能依赖当前线程语言的缓存结果使用。
+/// 构造时两种语言都准备好，展示时再按界面语言取用。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LocalizedText {
+    zh: String,
+    en: String,
+}
+
+impl LocalizedText {
+    pub fn new(zh: impl Into<String>, en: impl Into<String>) -> Self {
+        Self {
+            zh: zh.into(),
+            en: en.into(),
+        }
+    }
+
+    /// 按当前线程的界面语言取文案。
+    pub fn localize(&self) -> &str {
+        match lang() {
+            Lang::Zh => &self.zh,
+            Lang::En => &self.en,
+        }
+    }
+}
+
+/// 同时生成中英文两份文案，返回 [`LocalizedText`]。用于会随查询结果缓存、之后在别的
+/// 界面语言下复用的文本，不能在这里读取当前线程语言。
+#[macro_export]
+macro_rules! tr_both {
+    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        $crate::LocalizedText::new(format!($zh $(, $arg)*), format!($en $(, $arg)*))
     };
 }
 
