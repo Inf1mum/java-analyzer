@@ -138,7 +138,8 @@ fn method_ref_target<'a>(
     let fits_search = |second_search: bool,
                        fits: &dyn Fn(&Ty, &Ty) -> bool,
                        candidate: &MethodCandidate,
-                       formals: &[Ty]| {
+                       formals: &[Ty],
+                       search_params: &[Ty]| {
         takes_receiver(candidate) == second_search
             && (!second_search
                 || receiver.is_some_and(|receiver| {
@@ -146,7 +147,7 @@ fn method_ref_target<'a>(
                         .first()
                         .is_some_and(|first| receiver_fits(first, receiver))
                 }))
-            && params[params.len() - formals.len()..]
+            && search_params[search_params.len() - formals.len()..]
                 .iter()
                 .zip(formals)
                 .all(|(actual, formal)| fits(actual, formal))
@@ -156,7 +157,9 @@ fn method_ref_target<'a>(
      -> Vec<&(&MethodCandidate, Vec<Ty>)> {
         shaped
             .iter()
-            .filter(|(candidate, formals)| fits_search(second_search, fits, candidate, formals))
+            .filter(|(candidate, formals)| {
+                fits_search(second_search, fits, candidate, formals, params)
+            })
             .collect()
     };
     // `Type::m` 有两次独立的搜索（JLS 15.13.1）：函数类型的形参全当实参（静态方法），以及第一个
@@ -171,6 +174,10 @@ fn method_ref_target<'a>(
             phase1
         }
     };
+    // Substituted parameter lists for candidates that pin the target's own inference
+    // variables (see the constraint search below); the entries back references stored
+    // in `applicable`
+    let mut constraint_refit: Vec<(&MethodCandidate, Vec<Ty>)> = Vec::new();
     let mut applicable = phased(false);
     applicable.extend(phased(true));
     // 候选自己的类型参数（原始的 `Foo::new` 还有类的）由函数类型推断（JLS 15.13.1）。按声明的
@@ -190,7 +197,7 @@ fn method_ref_target<'a>(
             inferred
                 .iter()
                 .filter(|((candidate, _), formals)| {
-                    fits_search(takes_receiver(candidate), fits, candidate, formals)
+                    fits_search(takes_receiver(candidate), fits, candidate, formals, params)
                 })
                 .map(|(entry, _)| *entry)
                 .collect()
@@ -199,6 +206,84 @@ fn method_ref_target<'a>(
         if applicable.is_empty() {
             applicable = fitting(&loose);
         }
+    }
+    // The reference itself constrains the target's own inference variables: with a
+    // diamond constructor argument (`new Flat<>(Blank::new)` against a formal
+    // `Fn<X, Sc<Y>>`) the candidate's concrete formals bind the target's unfixed type
+    // parameters exactly the way a value argument would (javac 15.13.1). Bind them,
+    // substitute the function type's parameter list, and search again; every binding
+    // must satisfy the declared bounds, and a target variable the reference does not
+    // pin leaves the parameters alone (the comparison stays conservative).
+    if applicable.is_empty() {
+        let constrained: Vec<(&MethodCandidate, Vec<Ty>, Vec<Ty>)> = shaped
+            .iter()
+            .filter_map(|(candidate, formals)| {
+                let actuals = &params[params.len() - formals.len()..];
+                let own = variable_arity
+                    .explicit_type_args
+                    .is_empty()
+                    .then_some(GenericOwner::Method(candidate.id));
+                let enclosing = variable_arity
+                    .target_owners
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .chain(variable_arity.diamond_class.map(GenericOwner::Class));
+                let owners: Vec<GenericOwner> = own
+                    .into_iter()
+                    .chain(enclosing)
+                    .filter(|owner| params.iter().any(|p| p.mentions_params_of(*owner)))
+                    .collect();
+                if owners.is_empty() {
+                    return None;
+                }
+                let mut inference = Inference::new(owners.clone());
+                for (actual, formal) in actuals.iter().zip(formals) {
+                    inference.unify(db, platform, actual, formal);
+                }
+                let bindings = &inference.bindings;
+                let substituted: Vec<Ty> = params.iter().map(|p| p.subst(bindings)).collect();
+                let mentions_owners =
+                    |ty: &Ty| owners.iter().any(|owner| ty.mentions_params_of(*owner));
+                if substituted.iter().any(mentions_owners) {
+                    return None;
+                }
+                let within_bounds = bindings.iter().all(|(param, binding)| {
+                    inference.approximate.contains(&param)
+                        || type_param_bounds(db, param).iter().all(|bound| {
+                            let bound = bound.subst(&candidate.subst).subst(bindings);
+                            bound.contains_unknown()
+                                || mentions_type_param(&bound)
+                                || is_subtype(db, platform, binding, &bound)
+                        })
+                });
+                if !within_bounds {
+                    return None;
+                }
+                Some((*candidate, (*formals).to_vec(), substituted))
+            })
+            .collect();
+
+        for fits in [&strict as &dyn Fn(&Ty, &Ty) -> bool, &loose] {
+            for (candidate, formals, substituted) in &constrained {
+                if fits_search(
+                    takes_receiver(candidate),
+                    fits,
+                    candidate,
+                    formals,
+                    substituted,
+                ) && !constraint_refit
+                    .iter()
+                    .any(|(chosen, _)| chosen.id == candidate.id)
+                {
+                    constraint_refit.push((candidate, (*formals).to_vec()));
+                }
+            }
+            if !constraint_refit.is_empty() {
+                break;
+            }
+        }
+        applicable.extend(constraint_refit.iter());
     }
     if applicable.is_empty() {
         if let Some(chosen) = variable_arity_target(
@@ -209,7 +294,9 @@ fn method_ref_target<'a>(
             receiver,
             variable_arity,
             &shaped,
-            |c, f| fits_search(false, &loose, c, f) || fits_search(true, &loose, c, f),
+            |c, f| {
+                fits_search(false, &loose, c, f, params) || fits_search(true, &loose, c, f, params)
+            },
             takes_receiver,
             &strict,
         ) {
@@ -361,6 +448,10 @@ struct VariableArity<'a> {
     explicit_type_args: &'a [Ty],
     /// 原始类名的构造器引用（`Foo::new`）：类的类型参数和菱形一样由函数类型推断
     diamond_class: Option<ClassId>,
+    /// Inference owners of the enclosing call whose formal is this reference's target
+    /// (from `retarget_owners`): the reference pins the ones its candidates' formals
+    /// constrain
+    target_owners: Option<&'a [GenericOwner]>,
     /// 目标函数类型带通配符（`Sam<?, R>`）或者是原始类型（包括经过原始父接口）：函数类型的
     /// 形参是近似出来的，不可靠
     approximate_target: bool,
@@ -4467,7 +4558,16 @@ impl InferCtx<'_> {
                 }
                 ast::Expr::MethodRef(method_ref) => {
                     let target = method_ref_arg_target(&call, idx, lower_bounded);
+                    // The reference may pin this call's own inference variables from its
+                    // candidates (`new Flat<>(Blank::new)` pins the diamond's `X` from the
+                    // `Blank(String)` constructor); make the owners visible to the check
+                    let saved_owners = self.retarget_owners.take();
+                    self.retarget_owners = Some(vec![
+                        GenericOwner::Method(call.method),
+                        GenericOwner::Class(call.method.class),
+                    ]);
                     let mut produced = self.infer_method_ref(method_ref, Some(&target));
+                    self.retarget_owners = saved_owners;
                     if method_ref.is_constructor() {
                         produced =
                             self.parameterize_constructor_ref(&call, idx, produced, method_ref);
@@ -8459,6 +8559,7 @@ impl InferCtx<'_> {
             VariableArity {
                 explicit_type_args,
                 diamond_class: receiver.type_args().is_empty().then_some(class),
+                target_owners: self.retarget_owners.as_deref(),
                 approximate_target,
                 uncertain_members: false,
                 access: &access,
@@ -8770,6 +8871,7 @@ impl InferCtx<'_> {
             VariableArity {
                 explicit_type_args: &explicit_type_args,
                 diamond_class: None,
+                target_owners: self.retarget_owners.as_deref(),
                 approximate_target,
                 uncertain_members,
                 access: &|_| Some(true),
