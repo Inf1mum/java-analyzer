@@ -91,8 +91,10 @@ Environment variables:
   its projects the way it would in a process of its own.
 
 ## Memory and performance
-- Every project reload (roots added/removed, engine configuration changes, etc.) starts
-  from a fresh `AnalysisHost` and releases idle memory after the index/replacement results
+- A reload that only adds roots, or re-imports the open ones, keeps the analysis database, so
+  files that did not change are not parsed and indexed again. Removing a root starts from a
+  fresh `AnalysisHost`, because salsa never frees the inputs of deleted files. Every reload
+  releases idle memory after the index/replacement results
   are ready: the `mimalloc` purge delay is shortened to 1 ms on both the stdio and daemon
   startup paths (an explicit `MIMALLOC_PURGE_DELAY` is preserved); `release_idle_worker_memory`
   trims the mimalloc heaps of the main thread, rayon threads, and every worker of the task
@@ -161,10 +163,8 @@ Environment variables:
   higher than one process for all roots; the shape here is the same: `--shared` saves 59%
   RSS compared with per-project processes and is still 37.5% (footprint) / 41.8% (RSS)
   higher than all-roots after diagnostics—clearly lower than separate processes per
-  window, but still short of the all-roots lower bound. Repeated full reloads as roots
-  join incrementally, with allocation peaks and allocator-retained pages, remain the main
-  source of the gap (matching audichuang's conclusion in #691); importing only the newly
-  added root was not attempted.
+  window, but still short of the all-roots lower bound. Importing only
+  the newly added root was not attempted: every reload still imports all roots.
 
 ## Known limitations
 - The project model (`ProjectGraph`) maintains one merged result: when windows have

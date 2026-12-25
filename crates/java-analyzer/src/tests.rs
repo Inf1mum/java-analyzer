@@ -8335,6 +8335,36 @@ fn a_file_open_under_two_spellings_is_indexed_once() {
         assert_eq!(widgets(&mut client), [old_url.clone(), new_url.clone()]);
     }
 
+    // 移除一个根会重建分析库，重建后也一样
+    let before = widgets(&mut client);
+    let other = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/app/OtherRootOnly.java",
+            "package app;\n\nclass OtherRootOnly {}\n",
+        ),
+    ]);
+    let folder = json!({ "uri": Url::from_file_path(&other.root).unwrap(), "name": "other" });
+    for (added, removed, count) in [
+        (json!([folder]), json!([]), 1),
+        (json!([]), json!([folder]), 0),
+    ] {
+        client.notify_raw(
+            "workspace/didChangeWorkspaceFolders",
+            json!({ "event": { "added": added, "removed": removed } }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = client.request_raw("workspace/symbol", json!({ "query": "OtherRootOnly" }));
+            if found.as_array().unwrap().len() == count {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{found}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(widgets(&mut client), before);
+    }
+
     client.notify_raw(
         "textDocument/didClose",
         json!({ "textDocument": { "uri": old_url } }),

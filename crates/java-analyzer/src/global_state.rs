@@ -2633,11 +2633,11 @@ impl GlobalState {
         self.build_files = project.build_files;
         self.libraries.clear();
 
-        // 根变化（关闭或新增）都要清掉对应的旧文件和已算好的分析数据，再重建分析库。
-        // 每次重新导入都从新的 AnalysisHost 开始：只换 project 不会释放 salsa 里已经算过的
-        // 数据和各线程堆里被取代的旧页，逐步加入根时会越积越多。
+        // 不再打开的根：清掉它的文件，并换一个新的分析库，salsa 不会释放已删除文件的输入和
+        // 结果。其余的重新导入沿用原来的分析库，没有变的文件不用重新解析。
         let removed_roots = std::mem::take(&mut self.unload_roots);
-        {
+        let reset = !removed_roots.is_empty();
+        if reset {
             let pruned: Vec<(FileId, PathBuf)> = {
                 let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
                 vfs.iter()
@@ -2701,32 +2701,27 @@ impl GlobalState {
                 .map(|(id, path)| (id, self.file_kind(path)))
                 .collect()
         };
-        let (files, opened) = {
-            // 分析库重建后保留的文件都要重新进库；打开的文件带上编辑器的当前内容
-            let (files, opened): (Vec<_>, Vec<_>) = {
-                let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
-                let files = vfs
-                    .iter()
-                    .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "java"))
-                    .map(|(id, path)| {
-                        let text = vfs.file_contents(id).cloned().unwrap_or_default();
-                        (
-                            id,
-                            Some(FileChange::at_path(
-                                &path.to_string_lossy(),
-                                text,
-                                self.file_kind(path),
-                            )),
-                        )
-                    })
-                    .collect();
-                let opened = self.open_files.keys().copied().collect();
-                (files, opened)
-            };
-            self.vfs_mut().take_changes();
-            self.pending_opens.clear();
-            (files, opened)
-        };
+        let (mut files, mut opened, _, _) = self.take_file_changes();
+        if reset {
+            // 新的分析库是空的：留下的文件都要重新进库，打开的文件带上编辑器的当前内容
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            files = vfs
+                .iter()
+                .filter(|(id, path)| {
+                    path.extension().is_some_and(|ext| ext == "java")
+                        && !self.duplicate_spellings.contains(id)
+                })
+                .filter_map(|(id, path)| {
+                    let text = vfs.file_contents(id)?.clone();
+                    let kind = self.file_kind(path);
+                    Some((
+                        id,
+                        Some(FileChange::at_path(&path.to_string_lossy(), text, kind)),
+                    ))
+                })
+                .collect();
+            opened = self.open_files.keys().copied().collect();
+        }
         let change = Change {
             files,
             opened,
