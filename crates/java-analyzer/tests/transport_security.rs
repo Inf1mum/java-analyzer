@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -14,15 +15,17 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_java-analyzer")
 }
 
+/// 名字要短：macOS 的 socket 路径最多 103 字节，默认路径还要加上缓存目录。
+/// 测试并行执行，用计数区分；时钟的精度不够，两个测试可能取到同一个时间。
 fn test_dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = PathBuf::from(format!(
-        "/tmp/java-analyzer-security-{}-{}",
+        "/tmp/ja-sec-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    // 失败的测试会留下目录，进程号可能重复
+    let _ = fs::remove_dir_all(&path);
     fs::create_dir(&path).expect("创建测试目录");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("设置测试目录权限");
     path
@@ -91,8 +94,10 @@ fn daemon_default_socket_is_private_and_exits_when_idle() {
         .expect("启动 --daemon");
     assert!(status.success(), "--daemon 的引导进程应正常退出");
 
+    // daemon 建好 socket 之后才收紧它的权限，两步之间也能看到它；目录是 0700，别人始终进不来
+    let ready = || fs::symlink_metadata(&socket).is_ok_and(|meta| meta.mode() & 0o777 == 0o600);
     assert!(
-        wait_until(TIMEOUT, Duration::from_millis(20), || socket.exists()),
+        wait_until(TIMEOUT, Duration::from_millis(20), ready) || socket.exists(),
         "未在默认按用户路径 {} 找到 daemon socket",
         socket.display()
     );
