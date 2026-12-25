@@ -10472,6 +10472,100 @@ class Use {
         assert_eq!(inaccessible, ["Point", "Req", "No"], "{errors:#?}");
     }
 
+    /// `@UtilityClass` 的外层不全是静态的（或在方法体里）时 Lombok 只报错，类不会变成 final，能转成接口。
+    #[test]
+    fn lombok_utility_class_that_cannot_be_static() {
+        let diags = without_unused(check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.experimental.UtilityClass;
+class Main {
+    @UtilityClass class Member {}
+    interface Api { class Nested { @UtilityClass class Tool {} } }
+    class Inner { static class Nested { @UtilityClass class Tool {} } }
+    record Point(int x) { @UtilityClass class Tool {} }
+    @UtilityClass class Outer {
+        @UtilityClass class Tool { int size() { return 1; } }
+        class Plain { @UtilityClass class Tool { int size() { return 1; } } }
+    }
+    int sizes = Outer.Tool.size() + Outer.Plain.Tool.size();
+    int choice = switch (0) {
+        default:
+            @UtilityClass class Local {}
+            Local local = null;
+            Object task = (Runnable) local;
+            yield 0;
+    };
+    Object made(Member member, Api.Nested.Tool tool) {
+        return member == null ? (Runnable) member : (Runnable) tool;
+    }
+    void run(Inner.Nested.Tool inner, Point.Tool point) {
+        @UtilityClass class Local {}
+        class Holder { static class Nested { @UtilityClass static class Tool {} } }
+        Local local = null;
+        Holder.Nested.Tool nested = null;
+        Runnable[] tasks = {
+            (Runnable) inner, (Runnable) point, (Runnable) local, (Runnable) nested,
+        };
+    }
+}
+//- /lombok/experimental/UtilityClass.java
+package lombok.experimental;
+public @interface UtilityClass {}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            ["member", "tool"].map(|name| (DiagnosticCode::TypeMismatch, name.to_owned())),
+            "{diags:?}"
+        );
+    }
+
+    /// `try (new Object() { .. }.field)`：Lombok 不处理里面的类，`@Value` 不会让它变成 final。
+    #[test]
+    fn lombok_ignores_classes_in_a_resource_expression() {
+        let diags = without_unused(check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.Value;
+class Main {
+    interface Res extends AutoCloseable { void close(); }
+    void run() {
+        try (new Object() {
+            final Res res = open();
+            Res open() {
+                @Value class Seen {}
+                Seen ignored = null;
+                Object task = (Runnable) ignored;
+                return null;
+            }
+        }.res) {
+        }
+        try (Res res = new Object() {
+            Res open() {
+                @Value class Seen {}
+                Seen handled = null;
+                Object task = (Runnable) handled;
+                return null;
+            }
+        }.open()) {
+        }
+    }
+}
+//- /lombok/Value.java
+package lombok;
+public @interface Value {}
+"#,
+        ));
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::TypeMismatch, "handled".to_owned())],
+            "{diags:?}"
+        );
+    }
+
     /// #470：`@UtilityClass` 里声明的构造器、以及 `new` 一个工具类都报错；
     /// 通过类名调用静态成员不报。
     #[test]
@@ -18288,6 +18382,112 @@ class Erased implements First<List<String>>, Second<List<Integer>> { public void
         );
     }
 
+    /// 哪些父类型的方法参与冲突检查（和 javac 一致）：接口的私有方法、父类的私有方法不被继承；静态方法
+    /// 不和接口的方法比较；代换之后签名相同时，子接口的声明压过父接口的。
+    #[test]
+    fn only_inherited_methods_clash() {
+        let errors = |src: &str| -> Vec<(DiagnosticCode, String)> {
+            check(src)
+                .into_iter()
+                .filter(|(code, _)| {
+                    matches!(
+                        code,
+                        DiagnosticCode::NameClash
+                            | DiagnosticCode::IncompatibleDefaults
+                            | DiagnosticCode::InvalidOverride
+                            | DiagnosticCode::MissingImplementation
+                    )
+                })
+                .collect()
+        };
+        let valid = errors(
+            r#"
+import java.util.List;
+
+interface Private { private void f(String t) { } private void g(List<String> t) { } }
+class Sub implements Private { public int f(String o) { return 1; } void g(List<Integer> o) { } }
+interface SubPrivate extends Private { default int f(String o) { return 1; } }
+record Rec(int i) implements Private { public int f(String o) { return 1; } }
+class Anon { Object o = new Private() { public int f(String o) { return 1; } }; }
+
+interface Default { default void f(List<String> t) { } }
+class Static implements Default { static void f(List<Integer> o) { } }
+enum Constants { A; static int compareTo(Object o) { return 0; } }
+
+interface Text { default void f(String t) { } }
+interface Generic<T> extends Text { default void f(T t) { } }
+interface Abstract { void f(String t); }
+class Same implements Generic<String> { }
+interface SameInterface extends Text, Generic<String> { }
+abstract class SameAbstract implements Generic<String> { }
+
+class Hidden { private void f(String t) { } }
+abstract class NotImplemented extends Hidden implements Abstract { }
+"#,
+        );
+        assert_eq!(valid, []);
+
+        let invalid = errors(
+            r#"
+import java.util.List;
+
+interface Default { default void f(List<String> t) { } }
+class Instance implements Default { public void f(List<Integer> o) { } }
+class Parent { void s(List<String> t) { } }
+class Static extends Parent { static void s(List<Integer> o) { } }
+interface Private { private void p(List<String> t) { } private void p(List<Integer> t) { } }
+interface Named { default void n(String t) { } }
+
+interface Text { default void f(String t) { } }
+interface Generic<T> extends Text { default void f(T t) { } }
+interface Other { default void f(String t) { } }
+interface Overloaded<T> { default void f(T t) { } default void f(String t) { } }
+class Unrelated implements Generic<String>, Other { }
+class Twice implements Overloaded<String> { }
+
+interface Abstract { void f(String t); }
+interface GenericAbstract<T> extends Abstract { default void f(T t) { } }
+class Substituted implements GenericAbstract<String> { }
+class Hidden { private void f(String t) { } }
+class Missing extends Hidden implements Abstract { }
+class Package { void f(String t) { } }
+abstract class Weaker extends Package implements Abstract { }
+interface Bounded<T> { <X extends T> void b(X t); }
+abstract class Private2 implements Bounded<String> { private void b(String t) { } }
+abstract class Inherits extends Private2 { }
+interface GenericMethod<T> extends Text { <X> void f(T t); }
+interface Conflict extends Text, Abstract, GenericMethod<String> { }
+interface GenericAbstractMethod { <X> void f(String t); }
+interface GenericClash extends Text, Generic<String>, GenericAbstractMethod { }
+interface Number1 { default Integer r(String t) { return 0; } }
+interface Number2<T> extends Number1 { default Double r(T t) { return 0.0; } }
+interface Returns extends Number2<String> { }
+interface RawBase<T> extends Generic<String> { }
+interface RawConflict extends Text, Abstract, RawBase { }
+"#,
+        );
+        let expected = [
+            (DiagnosticCode::NameClash, "f"),
+            (DiagnosticCode::NameClash, "s"),
+            (DiagnosticCode::NameClash, "p"),
+            (DiagnosticCode::IncompatibleDefaults, "Unrelated"),
+            (DiagnosticCode::IncompatibleDefaults, "Twice"),
+            (DiagnosticCode::MissingImplementation, "Substituted"),
+            (DiagnosticCode::MissingImplementation, "Missing"),
+            (DiagnosticCode::InvalidOverride, "Weaker"),
+            // javac 在 Private2 里也报，这里还没有报
+            (DiagnosticCode::InvalidOverride, "Inherits"),
+            (DiagnosticCode::IncompatibleDefaults, "Conflict"),
+            (DiagnosticCode::IncompatibleDefaults, "GenericClash"),
+            (DiagnosticCode::IncompatibleDefaults, "Returns"),
+            (DiagnosticCode::IncompatibleDefaults, "RawConflict"),
+        ];
+        assert_eq!(
+            invalid,
+            expected.map(|(code, text)| (code, text.to_owned()))
+        );
+    }
+
     /// 父类里只是擦除后相同的重载不算实现，真正的实现访问级别更窄时照常报在类上；没有继承到的
     /// 私有方法、重新声明成抽象的方法不算。
     #[test]
@@ -21542,6 +21742,58 @@ class Main {
             "{diags:?}"
         );
     }
+    /// A constructor reference pins the enclosing call's own inference variables from
+    /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes
+    /// `X = String` (the `Blank(String)` constructor is the only candidate the function
+    /// type's parameter list can take). Comparing the reference against the still
+    /// unbound `X` reported a false "constructor parameters do not match the functional
+    /// interface" on code javac compiles (real shape: cactoos `Capitalized` with
+    /// `new org.cactoos.func.Flattened<>(IsBlank::new)`). A reference no candidate can
+    /// take is still reported.
+    #[test]
+    fn constructor_ref_constrains_the_target_inference() {
+        let diags = check(
+            r#"
+//- /Main.java
+interface Fn<X, Y> {
+    Y apply(X x) throws Exception;
+}
+
+interface Sc<T> {
+    T value() throws Exception;
+}
+
+class Blank implements Sc<Boolean> {
+    Blank(String s) { }
+    public Boolean value() { return false; }
+}
+
+class Two {
+    Two(int a, int b) { }
+}
+
+class Flat<X, Y> {
+    Flat(Fn<X, Sc<Y>> sclr) { }
+}
+
+class Main {
+    void run() {
+        Object ok = new Flat<>(Blank::new);
+        Object bad = new Flat<>(Two::new);
+        System.out.println(ok);
+        System.out.println(bad);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{diags:?}");
+        assert!(mismatches[0].1.contains("Two::new"), "{diags:?}");
+    }
+
     /// A `this(...)` edge whose overload choice is a guess must not become a constructor
     /// cycle: when every argument is a value-compatible block lambda its result type is
     /// unknown at resolution time, so several constructors pass applicability (any
