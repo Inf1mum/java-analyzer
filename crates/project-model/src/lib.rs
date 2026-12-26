@@ -167,8 +167,19 @@ pub struct RootModules {
     projects: FxHashMap<PathBuf, Vec<usize>>,
     /// 工程 → 只打开它一个时补进来的兄弟模块（都是导入的下标）
     siblings: FxHashMap<usize, Vec<usize>>,
-    /// 每次导入带来的模块，包括合并时因为重复没有留下的那些（记的是留下的那个）
-    modules: Vec<Vec<base_db::ModuleId>>,
+    imports: Vec<ImportedProject>,
+}
+
+/// 一次导入单独的结果。合并、链接之后的图里分不出来：重复的模块只留第一份，依赖的 jar 可能换成了
+/// 别的窗口打开的模块。
+#[derive(Debug, Clone, Default)]
+pub struct ImportedProject {
+    root: PathBuf,
+    /// 合并后的编号，包括因为重复没有留下的那些（记的是留下的那个）
+    pub modules: Vec<base_db::ModuleId>,
+    pub libraries: Vec<LibraryId>,
+    /// 它的源码根里、文件可能归了别的导入的那个模块的目录
+    pub shared_roots: Vec<(base_db::ModuleId, PathBuf)>,
 }
 
 impl RootModules {
@@ -188,20 +199,32 @@ impl RootModules {
         imports
     }
 
-    /// 打开了 `roots` 的窗口只有一个工程，而导入时没有哪个窗口是这样，还没有找过它的兄弟模块。
-    pub fn lacks_siblings(&self, roots: &[PathBuf]) -> bool {
-        matches!(self.imports_of(roots)[..], [only] if !self.siblings.contains_key(&only))
+    /// 打开了 `roots` 的窗口只有一个工程，它有兄弟模块还没有导入。兄弟模块都导入过时记下来就行。
+    pub fn lacks_siblings(&mut self, roots: &[PathBuf]) -> bool {
+        let [only] = self.imports_of(roots)[..] else {
+            return false;
+        };
+        if self.siblings.contains_key(&only) {
+            return false;
+        }
+        let siblings = maven::sibling_reactor_roots(&self.imports[only].root).into_iter();
+        let imported = |root| self.imports.iter().position(|import| import.root == root);
+        let siblings: Option<Vec<usize>> = siblings.map(imported).collect();
+        let lacks = siblings.is_none();
+        if let Some(mut siblings) = siblings {
+            siblings.retain(|sibling| *sibling != only);
+            self.siblings.insert(only, siblings);
+        }
+        lacks
     }
 
-    /// 打开了 `roots` 的窗口自己的模块（可能有重复）。还没有导入的根没有模块。
-    pub fn modules_of<'a>(
+    /// 打开了 `roots` 的窗口自己的工程。还没有导入的根没有工程。
+    pub fn projects_of<'a>(
         &'a self,
         roots: &[PathBuf],
-    ) -> impl Iterator<Item = base_db::ModuleId> + 'a {
-        self.imports_of(roots)
-            .into_iter()
-            .flat_map(|import| &self.modules[import])
-            .copied()
+    ) -> impl Iterator<Item = &'a ImportedProject> + 'a {
+        let imports = self.imports_of(roots).into_iter();
+        imports.map(|import| &self.imports[import])
     }
 }
 
@@ -946,7 +969,7 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
             .unwrap_or_default(),
     );
     let (mut merged, imports) = load_and_merge(roots, options);
-    root_modules.modules = imports.iter().map(|import| import.owned.clone()).collect();
+    root_modules.imports = imported_projects(&imports);
     if roots.len() > 1 {
         let configured_jdk = roots.iter().find_map(|root| {
             let mut ignored = Vec::new();
@@ -988,7 +1011,7 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
         let mut module_windows = vec![Vec::new(); merged.graph.modules.len()];
         let mut root_windows = vec![Vec::new(); roots.len()];
         for (window, own) in windows.iter().enumerate() {
-            for module in root_modules.modules_of(own) {
+            for module in root_modules.projects_of(own).flat_map(|p| &p.modules) {
                 module_windows[module.0 as usize].push(window);
             }
             for import in root_modules.imports_of(own) {
@@ -1021,8 +1044,10 @@ struct RootImport {
     api_release: Option<Option<u32>>,
     /// 合并后的模块编号
     modules: Range<usize>,
-    /// 合并后的模块编号，包括前面的根已经导入、合并时丢掉的（记的是留下的那个）
-    owned: Vec<base_db::ModuleId>,
+    /// 还没有算 `shared_roots`
+    project: ImportedProject,
+    /// `project.modules` 的下标和那个模块的源码根
+    source_roots: Vec<(usize, PathBuf)>,
     /// 各模块的根目录和源码根
     dirs: Vec<PathBuf>,
     /// 模块的坐标；导入器没有报告坐标的模块只有目录，坐标在它的 pom 里
@@ -1035,15 +1060,30 @@ struct RootImport {
 }
 
 impl RootImport {
-    fn new(project: &LoadedProject) -> RootImport {
+    fn new(root: &Path, project: &LoadedProject) -> RootImport {
         let graph = &project.graph;
         RootImport {
             jdk: graph.jdk.clone(),
             requested_jdk: project.requested_jdk,
             api_release: graph.modules.first().map(|_| graph.api_release()),
             modules: 0..graph.modules.len(),
-            owned: (0..graph.modules.len() as u32)
-                .map(base_db::ModuleId)
+            project: ImportedProject {
+                root: root.to_path_buf(),
+                modules: (0..graph.modules.len() as u32)
+                    .map(base_db::ModuleId)
+                    .collect(),
+                libraries: (0..graph.libraries.len() as u32).map(LibraryId).collect(),
+                shared_roots: Vec::new(),
+            },
+            source_roots: graph
+                .modules
+                .iter()
+                .enumerate()
+                .flat_map(|(i, m)| {
+                    m.source_roots
+                        .iter()
+                        .map(move |root| (i, root.path.clone()))
+                })
                 .collect(),
             dirs: graph
                 .modules
@@ -1085,6 +1125,49 @@ impl RootImport {
                 .collect(),
         }
     }
+}
+
+fn imported_projects(imports: &[RootImport]) -> Vec<ImportedProject> {
+    let mut projects: Vec<_> = imports
+        .iter()
+        .map(|import| import.project.clone())
+        .collect();
+    if let [_] = imports {
+        return projects;
+    }
+    // 同一个目录只读一次，文件归最深的那个源码根的模块：按规范路径找相同的、一个在另一个里面的
+    let source_roots: Vec<(usize, base_db::ModuleId, &PathBuf, PathBuf)> = imports
+        .iter()
+        .enumerate()
+        .flat_map(|(import, setup)| {
+            let roots = setup.source_roots.iter();
+            roots.map(move |(module, dir)| {
+                (import, setup.project.modules[*module], dir, real_path(dir))
+            })
+        })
+        .collect();
+    let mut by_path: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (i, (.., real)) in source_roots.iter().enumerate() {
+        by_path.entry(real).or_default().push(i);
+    }
+    for (import, module, dir, real) in &source_roots {
+        for ancestor in real.ancestors() {
+            for outer in by_path.get(ancestor).into_iter().flatten() {
+                let (outer_import, outer_module, outer_dir, _) = &source_roots[*outer];
+                if outer_import == import || outer_module == module {
+                    continue;
+                }
+                // 文件的路径可能是从任何一个源码根走进去的
+                let inside = real.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                let dirs = [dir.to_path_buf(), outer_dir.join(inside)];
+                let shared = &mut projects[*import].shared_roots;
+                shared.extend(dirs.map(|dir| (*outer_module, dir)));
+                let shared = &mut projects[*outer_import].shared_roots;
+                shared.push((*module, dir.to_path_buf()));
+            }
+        }
+    }
+    projects
 }
 
 /// 没有显式配置 JDK 的多根工作区：互不相关的根各用各的 JDK。
@@ -1369,9 +1452,9 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
         };
         return (empty, Vec::new());
     };
-    let mut imports = vec![RootImport::new(&merged)];
-    for project in loaded {
-        let mut import = RootImport::new(&project);
+    let mut imports = vec![RootImport::new(&roots[0], &merged)];
+    for (root, project) in roots[1..].iter().zip(loaded) {
+        let mut import = RootImport::new(root, &project);
         let module_offset = merged.graph.modules.len();
         let module_roots: Vec<PathBuf> = project
             .graph
@@ -1379,7 +1462,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             .iter()
             .map(|m| m.root.clone())
             .collect();
-        import.owned = merge_graph(&mut merged.graph, project.graph);
+        let merged_ids = merge_graph(&mut merged.graph, project.graph);
+        (import.project.modules, import.project.libraries) = merged_ids;
         import.modules = module_offset..merged.graph.modules.len();
         imports.push(import);
         // 模块编号顺延；嵌套的根里被跳过的重复模块不再记
@@ -1432,8 +1516,11 @@ fn is_imported(
     imported
 }
 
-/// 返回 `other` 的各个模块合并后的编号。
-fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) -> Vec<base_db::ModuleId> {
+/// 返回 `other` 的各个模块、各个库合并后的编号。
+fn merge_graph(
+    into: &mut ProjectGraph,
+    other: ProjectGraph,
+) -> (Vec<base_db::ModuleId>, Vec<LibraryId>) {
     let module_offset = into.modules.len();
     // 另一张图里的库编号 → 合并后的编号
     let library_map: Vec<LibraryId> = other
@@ -1486,7 +1573,7 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) -> Vec<base_db::Mod
     if into.jdk.is_none() {
         into.jdk = other.jdk;
     }
-    module_map
+    (module_map, library_map)
 }
 
 /// 各平台的类路径。只有一个平台时就是 [`build_class_path`]。
@@ -1613,7 +1700,8 @@ mod tests {
             requested_jdk: Some(release),
             api_release: Some(Some(release)),
             modules: module..module + 1,
-            owned: vec![base_db::ModuleId(module as u32)],
+            project: ImportedProject::default(),
+            source_roots: Vec::new(),
             dirs: vec![PathBuf::from(dir)],
             coordinates: Vec::new(),
             pom_modules: Vec::new(),

@@ -592,76 +592,6 @@ fn pom(group: &str, parent: &str, artifact: &str, dependencies: &[&str]) -> Stri
     )
 }
 
-/// 自己的模块链接到的模块只在别的窗口里打开：代码解析得到它，按名字也列得出来，它依赖的也是。
-/// 但它的文件不是这个窗口的，不算进整个工程的诊断。
-#[test]
-fn modules_linked_from_another_window_are_listed_but_not_diagnosed() {
-    let main = "package web;\n\nclass Web {\n    Object a = CoreTh;\n    Object b = coreStat;\n    CoreThing c;\n}\n";
-    let project = project(&[
-        file("base/pom.xml", pom("ja.linked", "", "base", &[])),
-        file(
-            "base/src/main/java/base/BaseThing.java",
-            "package base;\n\npublic class BaseThing {}\n",
-        ),
-        file("core/pom.xml", pom("ja.linked", "", "core", &["base"])),
-        file(
-            "core/src/main/java/core/CoreThing.java",
-            "package core;\n\npublic class CoreThing {\n    public static int coreStatic() { return 1; }\n}\n",
-        ),
-        file(
-            "core/src/main/java/core/BrokenCore.java",
-            "package core;\n\nclass BrokenCore {\n    int x = ;\n}\n",
-        ),
-        file("web/pom.xml", pom("ja.linked", "", "web", &["core"])),
-        file("web/src/main/java/web/Web.java", main),
-    ]);
-    let [base, core, web] = ["base", "core", "web"].map(|root| project.path(root));
-    let daemon = daemon();
-    let mut all = maven(&daemon, &web);
-    change_folders(&all, &[&core, &base], &[]);
-    wait_imported(&mut all, &base);
-    let mut own = maven(&daemon, &web);
-    wait_imported(&mut own, &web);
-    let url = project.url("web/src/main/java/web/Web.java");
-    own.open(&url, main);
-
-    assert_eq!(completions(&mut own, &url, main, "= CoreTh"), ["CoreThing"]);
-    let members = completions(&mut own, &url, main, "= coreStat");
-    assert!(
-        members.iter().any(|label| label.starts_with("coreStatic")),
-        "{members:?}"
-    );
-    assert_eq!(names(&mut own, "CoreThing"), ["CoreThing"]);
-    assert_eq!(names(&mut own, "BaseThing"), ["BaseThing"]);
-    let at = position_of(main, "CoreThing c", 0, 1);
-    let actions = own.request_raw(
-        "textDocument/codeAction",
-        json!({
-            "textDocument": { "uri": url },
-            "range": { "start": at, "end": at },
-            "context": { "diagnostics": [] },
-        }),
-    );
-    let mut titles = actions.as_array().unwrap().iter();
-    assert!(
-        titles.any(|action| action["title"] == "Import core.CoreThing"),
-        "{actions}"
-    );
-    let diagnosed = |client: &mut Client| -> Vec<String> {
-        let report = client.request_raw("workspace/diagnostic", json!({ "previousResultIds": [] }));
-        let items = report["items"].as_array().cloned().unwrap_or_default();
-        let uri = |item: &Value| item["uri"].as_str().unwrap().to_owned();
-        let mut uris: Vec<String> = items.iter().map(uri).collect();
-        uris.sort();
-        uris
-    };
-    let broken = project.url("core/src/main/java/core/BrokenCore.java");
-    assert_eq!(diagnosed(&mut own), [url.to_string()]);
-    assert_eq!(diagnosed(&mut all), [broken.to_string(), url.to_string()]);
-    drop((all, own));
-    daemon.join();
-}
-
 /// 只打开一个模块的窗口要补进兄弟模块，即使这个模块早就由打开了几个根的窗口导入过：根的并集没变
 /// 也要再导入。`before`、`after` 是窗口先后打开的根。
 fn siblings_after(before: &[&str], after: &[&str], wait: bool) -> Vec<String> {
@@ -748,30 +678,319 @@ fn routes_are_combined_within_the_window() {
     daemon.join();
 }
 
-/// 两个窗口的模块写了同一个源码目录：文件只归先导入的那个模块，两个窗口都要看得到。
+/// 名字里有 `queries` 之一的符号、`needles` 处的补全和导入修复、整个工程的诊断。
+fn listed(
+    client: &mut Client,
+    queries: &[&str],
+    open: Option<(&Url, &str)>,
+    needles: &[&str],
+) -> Vec<Vec<String>> {
+    let mut res: Vec<Vec<String>> = queries.iter().map(|query| names(client, query)).collect();
+    let (url, text) = open.unzip();
+    for needle in needles {
+        let (url, text) = (url.unwrap(), text.unwrap());
+        res.push(completions(client, url, text, needle));
+        let at = position_of(text, needle, 0, 1);
+        let actions = client.request_raw(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": url },
+                "range": { "start": at, "end": at },
+                "context": { "diagnostics": [] },
+            }),
+        );
+        let titles = actions.as_array().unwrap().iter();
+        let titles = titles.filter_map(|action| action["title"].as_str());
+        res.push(titles.map(str::to_owned).collect());
+    }
+    let report = client.request_raw("workspace/diagnostic", json!({ "previousResultIds": [] }));
+    let items = report["items"].as_array().unwrap().iter();
+    res.push(items.map(|item| item["uri"].to_string()).collect());
+    res.iter_mut().for_each(|part| part.sort());
+    res
+}
+
+/// `roots` 不加 `--shared` 单独打开时 `probe` 的结果。
+fn alone<T>(roots: &[&Path], probe: impl Fn(&mut Client) -> T) -> T {
+    let options = json!({ "maven": { "useCli": false } });
+    let mut client = Client::start_with_options(roots[0], json!({}), options);
+    open_rest(&mut client, roots);
+    let res = probe(&mut client);
+    client.shutdown();
+    res
+}
+
+fn open_rest(client: &mut Client, roots: &[&Path]) {
+    if roots.len() > 1 {
+        change_folders(client, &roots[1..], &[]);
+    }
+    wait_imported(client, roots[roots.len() - 1]);
+}
+
+/// 打开 `roots` 的窗口，等它导入完。
+fn maven_roots(daemon: &SharedDaemon, roots: &[&Path]) -> Client {
+    let mut client = maven(daemon, roots[0]);
+    open_rest(&mut client, roots);
+    client
+}
+
+const WEB: &str =
+    "package web;\n\nclass Web {\n    Object a = QLink;\n    QJarItem b;\n    QLinkCore c;\n}\n";
+
+/// 依赖的模块在别的窗口里打开着：这个窗口列出来的是自己的 jar，没有安装时什么都没有，和单独打开时
+/// 一样。那个窗口离线、重新加入，根的并集不变，也还是这样。
 #[test]
-fn a_source_directory_declared_by_two_windows_belongs_to_both() {
-    let project = project(&[
-        file("other/java-analyzer.toml", CONFIG),
+fn modules_open_in_another_window_do_not_replace_the_jar() {
+    for installed in [true, false] {
+        let mut web_pom = pom("ja.jar", "", "web", &["core"]);
+        if installed {
+            web_pom = web_pom.replace(
+                "</version></dependency>",
+                "</version><scope>system</scope><systemPath>${project.basedir}/lib/core.jar</systemPath></dependency>",
+            );
+        }
+        let project = project(&[
+            file("web/pom.xml", web_pom),
+            file("web/src/main/java/web/Web.java", WEB),
+            file("core/pom.xml", pom("ja.jar", "", "core", &[])),
+            file(
+                "core/src/main/java/core/QLinkCore.java",
+                "package core;\n\npublic class QLinkCore {\n    int x = ;\n}\n",
+            ),
+            file(
+                "core/src/main/java/core/QLinkBoth.java",
+                "package core;\n\npublic class QLinkBoth {}\n",
+            ),
+        ]);
+        let [web, core] = ["web", "core"].map(|root| project.path(root));
+        let classes = ["core/QJarItem", "core/QLinkBoth"]
+            .map(|name| (format!("{name}.class"), class_bytes(name)));
+        let classes = classes
+            .each_ref()
+            .map(|(path, bytes)| (&**path, bytes.clone()));
+        write_jar(&web.join("lib/core.jar"), &classes);
+        let url = project.url("web/src/main/java/web/Web.java");
+        let probe = |client: &mut Client| {
+            client.open(&url, WEB);
+            // 只在 jar 里有的类（`QJarItem`）补全不出来：代码里的名字还按合并后的工程解析
+            let needles = ["= QLink", "QLinkCore"];
+            let listed = listed(client, &["QJar", "QLink"], Some((&url, WEB)), &needles);
+            close(client, &url);
+            listed
+        };
+        let probe_core = |client: &mut Client| listed(client, &["QJar", "QLink"], None, &[]);
+        let expected = alone(&[&web], probe);
+        assert_eq!(expected[0].is_empty(), !installed, "{expected:?}");
+        let expected_both = alone(&[&web, &core], probe);
+        let expected_core = alone(&[&core], probe_core);
+
+        let daemon = daemon();
+        let mut both = maven_roots(&daemon, &[&web, &core]);
+        let mut own = maven_roots(&daemon, &[&web]);
+        let mut other = maven_roots(&daemon, &[&core]);
+        assert_eq!(probe(&mut own), expected);
+        assert_eq!(probe_core(&mut other), expected_core);
+        assert_eq!(probe(&mut both), expected_both);
+        drop(both);
+        wait_for_client_count(&daemon, 2);
+        assert_eq!(probe(&mut own), expected);
+        assert_eq!(probe_core(&mut other), expected_core);
+        let mut both = maven_roots(&daemon, &[&web, &core]);
+        assert_eq!(probe(&mut both), expected_both);
+        assert_eq!(probe(&mut own), expected);
+        assert_eq!(probe_core(&mut other), expected_core);
+        drop((both, own, other));
+        daemon.join();
+    }
+}
+
+/// 别的窗口里的依赖模块带着很多测试代码和测试依赖：不能占掉自己的名额。
+#[test]
+fn tests_of_a_module_in_another_window_take_no_places() {
+    let core = pom("ja.tests", "", "core", &["helper"]);
+    let mut files = vec![
+        file("web/pom.xml", pom("ja.tests", "", "web", &["core"])),
         file(
-            "shared/src/shared/InShared.java",
-            "package shared;\n\npublic class InShared {}\n",
+            "web/src/main/java/web/QWindowCaseZZZ.java",
+            "package web;\n\npublic class QWindowCaseZZZ {}\n",
+        ),
+        file(
+            "core/pom.xml",
+            core.replace(
+                "</version></dependency>",
+                "</version><scope>test</scope></dependency>",
+            ),
+        ),
+        file("helper/pom.xml", pom("ja.tests", "", "helper", &[])),
+        file(
+            "helper/src/main/java/helper/QWindowCaseHelper.java",
+            "package helper;\n\npublic class QWindowCaseHelper {}\n",
+        ),
+    ];
+    files.extend((0..140).map(|n| {
+        file(
+            format!("core/src/test/java/core/QWindowCase{n}.java"),
+            format!("package core;\n\npublic class QWindowCase{n} {{}}\n"),
+        )
+    }));
+    let project = project(&files);
+    let [web, core, helper] = ["web", "core", "helper"].map(|root| project.path(root));
+    let probe = |client: &mut Client| listed(client, &["QWindowCase"], None, &[]);
+    let expected = alone(&[&web], probe);
+    assert_eq!(expected[0], ["QWindowCaseZZZ"]);
+    let daemon = daemon();
+    let all = maven_roots(&daemon, &[&web, &core, &helper]);
+    let mut own = maven_roots(&daemon, &[&web]);
+    assert_eq!(probe(&mut own), expected);
+    drop((all, own));
+    daemon.join();
+}
+
+/// 两份配置写了同一个模块目录，类路径不同：各自列出自己的 jar。
+#[test]
+fn windows_with_the_same_module_keep_their_own_class_path() {
+    let project = project(&[file(
+        "shared/src/shared/InShared.java",
+        "package shared;\n\nclass InShared {}\n",
+    )]);
+    let shared = project.path("shared");
+    let roots = [("one", "QJarOne"), ("two", "QJarTwo")].map(|(name, class)| {
+        let root = project.path(name);
+        let jar = root.join("lib.jar");
+        let bytes = class_bytes(&format!("p/{class}"));
+        write_jar(&jar, &[(&format!("p/{class}.class"), bytes)]);
+        let config = format!(
+            "[[module]]\nname = \"app\"\nroot = {shared:?}\nsources = [\"src\"]\nclasspath = [{jar:?}]\n"
+        );
+        std::fs::write(root.join("java-analyzer.toml"), config).unwrap();
+        root
+    });
+    let probe = |client: &mut Client| listed(client, &["QJar", "InShared"], None, &[]);
+    let daemon = daemon();
+    let mut windows = roots.clone().map(|root| connect(&daemon, &root));
+    for (window, root) in windows.iter_mut().zip(&roots) {
+        let expected = alone(&[root], probe);
+        assert_eq!(expected[0].len(), 1);
+        assert_eq!(probe(window), expected);
+    }
+    drop(windows);
+    daemon.join();
+}
+
+/// 依赖的模块在别的窗口里打开着，里面有同名的契约接口：它的路由不能算到自己的实现类上。
+#[test]
+fn routes_of_a_module_in_another_window_are_not_combined() {
+    let api = |root: &str| {
+        file(
+            format!("{root}/src/main/java/{root}/OrdersApi.java"),
+            format!("package {root};\n\npublic interface OrdersApi {{\n    @GetMapping(\"/{root}/orders\")\n    String list();\n}}\n"),
+        )
+    };
+    let project = project(&[
+        file("web/pom.xml", pom("ja.routes", "", "web", &["core"])),
+        api("web"),
+        file(
+            "web/src/main/java/web/OrdersController.java",
+            "package web;\n\n@RestController\npublic class OrdersController implements OrdersApi {\n    public String list() { return \"\"; }\n}\n",
+        ),
+        file("core/pom.xml", pom("ja.routes", "", "core", &[])),
+        api("core"),
+    ]);
+    let [web, core] = ["web", "core"].map(|root| project.path(root));
+    let probe = |client: &mut Client| listed(client, &["/orders"], None, &[]);
+    let expected = alone(&[&web], probe);
+    assert_eq!(expected[0], ["GET /web/orders"]);
+    let daemon = daemon();
+    let both = maven_roots(&daemon, &[&web, &core]);
+    let mut own = maven_roots(&daemon, &[&web]);
+    assert_eq!(probe(&mut own), expected);
+    drop((both, own));
+    daemon.join();
+}
+
+/// 没有兄弟模块、或者兄弟模块都已经导入了：只打开一个工程的窗口接入不重新导入。
+#[test]
+fn a_single_project_without_missing_siblings_is_not_imported_again() {
+    let parent = "<parent><groupId>ja.once</groupId><artifactId>parent</artifactId><version>1</version></parent>";
+    let project = project(&[
+        file("a/java-analyzer.toml", CONFIG),
+        file("a/src/app/InA.java", "package app;\n\nclass InA {}\n"),
+        file("b/java-analyzer.toml", CONFIG),
+        file("c/pom.xml", pom("ja.once", "", "c", &[])),
+        file("app/pom.xml", pom("ja.once", parent, "app", &[])),
+        file("lib/pom.xml", pom("ja.once", parent, "lib", &[])),
+        file(
+            "lib/src/main/java/lib/InLib.java",
+            "package lib;\n\nclass InLib {}\n",
         ),
     ]);
-    let shared = project.path("shared/src");
-    for root in ["one", "two"] {
-        let config = format!("[[module]]\nname = \"app\"\nsources = [{shared:?}]\n");
-        std::fs::create_dir_all(project.path(root)).unwrap();
-        let path = project.path(&format!("{root}/java-analyzer.toml"));
-        std::fs::write(path, config).unwrap();
-    }
+    let roots = ["a", "b", "c", "app", "lib"].map(|root| project.path(root));
     let daemon = daemon();
-    let mut one = connect(&daemon, &project.path("one"));
-    let mut two = connect(&daemon, &project.path("two"));
-    let mut other = connect(&daemon, &project.path("other"));
-    assert_eq!(names(&mut one, "InShared"), ["InShared"]);
-    assert_eq!(names(&mut two, "InShared"), ["InShared"]);
-    assert_eq!(names(&mut other, "InShared"), [""; 0]);
-    drop((one, two, other));
+    let capabilities = json!({ "window": { "workDoneProgress": true } });
+    let options = json!({ "maven": { "useCli": false } });
+    let mut all = daemon.connect_with(&roots[0], capabilities, options, None);
+    let rest: Vec<&Path> = roots[1..].iter().map(|root| &**root).collect();
+    change_folders(&all, &rest, &[]);
+    wait_imported(&mut all, &roots[4]);
+    let imports = |client: &mut Client| {
+        // 前面的通知都收下来
+        names(client, "InA");
+        let begun = client.notifications.iter().filter(|n| {
+            n.params["token"] == "java-analyzer/load" && n.params["value"]["kind"] == "begin"
+        });
+        begun.count()
+    };
+    let before = imports(&mut all);
+    assert!(before > 0);
+    for (root, query) in [(&roots[0], "InA"), (&roots[2], "InC"), (&roots[3], "InLib")] {
+        let probe = |client: &mut Client| listed(client, &[query], None, &[]);
+        let mut own = maven_roots(&daemon, &[root]);
+        assert_eq!(probe(&mut own), alone(&[root], probe), "{query}");
+    }
+    assert_eq!(imports(&mut all), before);
+    drop(all);
+    daemon.join();
+}
+
+/// 两个窗口的模块写了同一个源码目录，或者把别的窗口的源码根里面的一个目录单独打开：文件只归一个
+/// 模块，两个窗口都要看得到。
+#[test]
+fn overlapping_source_directories_belong_to_every_window() {
+    let config = "[[module]]\nname = \"app\"\nsources = [\"../shared/src\"]\n";
+    let project = project(&[
+        file("one/java-analyzer.toml", config),
+        file("two/java-analyzer.toml", config),
+        file(
+            "shared/src/pack/InShared.java",
+            "package pack;\n\npublic class InShared {\n    int x = ;\n}\n",
+        ),
+        file(
+            "shared/src/rest/InSharedRest.java",
+            "package rest;\n\npublic class InSharedRest {}\n",
+        ),
+        file("other/java-analyzer.toml", CONFIG),
+        file(
+            "other/src/app/InOther.java",
+            "package app;\n\nclass InOther {}\n",
+        ),
+    ]);
+    let probe = |client: &mut Client| {
+        let mut listed = listed(client, &["InShared", "InOther"], None, &[]);
+        // 同一个文件经过哪个窗口的路径读进来都行
+        let uris = listed.last_mut().unwrap();
+        uris.iter_mut()
+            .for_each(|uri| *uri = uri.rsplit('/').next().unwrap().to_owned());
+        listed
+    };
+    let daemon = daemon();
+    let mut windows = Vec::new();
+    for root in ["one", "two", "shared/src/pack", "other"] {
+        let root = project.path(root);
+        windows.push((connect(&daemon, &root), root));
+    }
+    for (window, root) in &mut windows {
+        assert_eq!(probe(window), alone(&[root], probe), "{}", root.display());
+    }
+    drop(windows);
     daemon.join();
 }

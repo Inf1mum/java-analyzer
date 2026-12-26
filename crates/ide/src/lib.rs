@@ -670,7 +670,7 @@ impl Analysis {
                 .workspace_files()
                 .into_iter()
                 .map(|(file_id, _)| file_id)
-                .filter(|file_id| self.scope.has_own_file(db, *file_id))
+                .filter(|file_id| self.scope.has_file(db, *file_id))
                 .collect()
         })
     }

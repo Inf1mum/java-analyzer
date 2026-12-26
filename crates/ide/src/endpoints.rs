@@ -1035,7 +1035,7 @@ pub(crate) fn endpoints(db: &dyn Db, scope: WindowScope) -> Vec<NavigationTarget
         _ => window_endpoints(db, workspace(db), scope),
     };
     all.iter()
-        .filter(|e| !e.is_client() && scope.has_own_file(db, e.file_id))
+        .filter(|e| !e.is_client() && scope.has_file(db, e.file_id))
         .map(Endpoint::to_nav)
         .collect()
 }

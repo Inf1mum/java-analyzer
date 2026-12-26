@@ -12,8 +12,7 @@ use std::{
 
 use anyhow::Context;
 use base_db::{
-    DependencyTarget, ModuleId, ProjectGraph, SourceRootKind, WindowFiles, WindowProject,
-    WindowScope,
+    DependencyTarget, ProjectGraph, SourceRootKind, WindowFiles, WindowProject, WindowScope,
 };
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
@@ -617,42 +616,38 @@ impl GlobalState {
 
     /// 打开了 `roots` 的窗口的工程。
     fn window_project(&self, roots: &[PathBuf]) -> WindowProject {
-        let mut own = WindowProject {
-            modules: self.root_modules.modules_of(roots).collect(),
-            ..WindowProject::default()
-        };
-        let mut pending: Vec<ModuleId> = own.modules.iter().copied().collect();
-        while let Some(module) = pending.pop() {
-            let module = self.project.module(module);
-            for dependency in module.dependencies.iter().chain(&module.replaced_jars) {
-                match dependency.target {
-                    // 库在平台 0 上的容器编号就是它的 `LibraryId`
-                    DependencyTarget::Library(library) => {
-                        own.libraries.extend(self.class_path.library_of(library.0));
-                    }
-                    DependencyTarget::Module(module) | DependencyTarget::ModuleTests(module) => {
-                        if !own.modules.contains(&module) && own.linked.insert(module) {
-                            pending.push(module);
-                        }
-                    }
+        let mut own = WindowProject::default();
+        for project in self.root_modules.projects_of(roots) {
+            own.modules.extend(&project.modules);
+            own.libraries
+                .extend(project.libraries.iter().map(|library| library.0));
+        }
+        for project in self.root_modules.projects_of(roots) {
+            let shared = project.shared_roots.iter();
+            let shared = shared.filter(|(module, _)| !own.modules.contains(module));
+            own.shared_roots
+                .extend(shared.map(|(_, dir)| base_db::root_dir(dir)));
+        }
+        // `replaceLibraries` 的库追加在模块原来的依赖后面
+        for module in &own.modules {
+            let imported = self.base_project.module(*module).dependencies.len();
+            let added = &self.project.module(*module).dependencies[imported..];
+            for dependency in added {
+                if let DependencyTarget::Library(library) = dependency.target {
+                    own.libraries.insert(library.0);
                 }
             }
         }
-        let own_roots = own.modules.iter();
-        let own_roots = own_roots.flat_map(|module| &self.project.module(*module).source_roots);
-        let own_roots: FxHashSet<&Path> = own_roots.map(|root| root.path.as_path()).collect();
-        for (index, module) in self.project.modules.iter().enumerate() {
-            if !own.modules.contains(&ModuleId(index as u32)) {
-                let shared = module.source_roots.iter().map(|root| root.path.as_path());
-                let shared = shared.filter(|root| own_roots.contains(root));
-                own.shared_roots.extend(shared.map(base_db::root_dir));
-            }
-        }
+        // 库在平台 0 上的容器编号就是它的 `LibraryId`
+        let libraries = own.libraries.iter();
+        own.libraries = libraries
+            .filter_map(|library| self.class_path.library_of(*library))
+            .collect();
         own
     }
 
-    /// 有窗口的根只对应一个工程，但导入时还没有找过它的兄弟模块。
-    fn lacks_siblings(&self) -> bool {
+    /// 有窗口的根只对应一个工程，它的兄弟模块还没有导入。
+    fn lacks_siblings(&mut self) -> bool {
         let mut windows = self.client_roots.values();
         windows.any(|roots| self.root_modules.lacks_siblings(roots))
     }
@@ -1124,9 +1119,10 @@ impl GlobalState {
         let engine_reload = was_engine && config.project_model_differs_from(&previous_engine);
         // 没有声明根的窗口不带来工程：daemon 的当前目录是最早那个窗口的，和它无关
         self.client_roots.insert(client, declared_roots(&params));
+        let lacks_siblings = !self.loading && self.lacks_siblings();
         self.update_scopes();
         let (added, removed) = self.sync_roots();
-        let changed = added || !removed.is_empty() || (!self.loading && self.lacks_siblings());
+        let changed = added || !removed.is_empty() || lacks_siblings;
         if !removed.is_empty() {
             self.queue_unload(removed);
         }
@@ -2146,12 +2142,12 @@ impl GlobalState {
                         }
                     }
                 }
+                let lacks_siblings = !self.loading && self.lacks_siblings();
                 self.update_scopes();
                 let (added, removed_roots) = self.sync_roots();
                 if !removed_roots.is_empty() {
                     self.queue_unload(removed_roots.clone());
                 }
-                let lacks_siblings = !self.loading && self.lacks_siblings();
                 if added || !removed_roots.is_empty() || lacks_siblings {
                     self.start_project_load();
                 }
@@ -3492,6 +3488,7 @@ mod tests {
         );
         let mut state = GlobalState::new_daemon(config, Default::default(), Duration::ZERO);
         state.project = Arc::new(loaded.graph);
+        state.base_project = state.project.clone();
         state.root_modules = loaded.root_modules;
         state.class_path = Arc::new(project_model::build_class_paths(&state.project, &plan));
         state.client_roots.insert(ClientId(1), windows[1].clone());

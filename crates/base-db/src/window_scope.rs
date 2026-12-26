@@ -15,12 +15,9 @@ use crate::{dir_is_within, file_entry, workspace, Db, FileId, FileKind, ModuleId
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowProject {
     pub modules: FxHashSet<ModuleId>,
-    /// 这些模块（间接）依赖的模块，只在别的窗口里打开：单独打开时用的是它们的 jar，所以按名字
-    /// 列得出来，但文件不是这个窗口的
-    pub linked: FxHashSet<ModuleId>,
-    /// 以上模块依赖的库（[`crate::ClassPaths::library_of`] 的编号）
+    /// 单独打开时类路径上的库（[`crate::ClassPaths::library_of`] 的编号）
     pub libraries: FxHashSet<u32>,
-    /// 自己的模块和别的窗口的模块都写了的源码根：文件只记着其中一个模块
+    /// 和别的窗口的模块共用的源码目录：文件只记着其中一个模块
     pub shared_roots: FxHashSet<SmolStr>,
 }
 
@@ -54,18 +51,8 @@ pub enum WindowScope {
 }
 
 impl WindowScope {
-    /// 工作区源码文件 `file_id` 里的声明按名字列不列得出来。
+    /// 工作区源码文件 `file_id` 是否在范围里。
     pub fn has_file(self, db: &dyn Db, file_id: FileId) -> bool {
-        self.contains(db, file_id, true)
-    }
-
-    /// 工作区源码文件 `file_id` 是不是这个窗口自己的：同 [`Self::has_file`]，不算
-    /// [`WindowProject::linked`] 的。
-    pub fn has_own_file(self, db: &dyn Db, file_id: FileId) -> bool {
-        self.contains(db, file_id, false)
-    }
-
-    fn contains(self, db: &dyn Db, file_id: FileId, linked: bool) -> bool {
         let contents = match self {
             WindowScope::All => return true,
             WindowScope::Window(contents) => contents,
@@ -79,13 +66,10 @@ impl WindowScope {
         };
         // 自己的模块的文件不必读 `files`：它随着开关文件变
         let project = contents.project(db);
-        if module.is_some_and(|module| {
-            project.modules.contains(&module) || (linked && project.linked.contains(&module))
-        }) {
+        if module.is_some_and(|module| project.modules.contains(&module)) {
             return true;
         }
-        let dir = entry.source.dir(db);
-        let within = |root: &SmolStr| dir_is_within(dir, root);
+        let within = |root: &SmolStr| dir_is_within(entry.source.dir(db), root);
         if project.shared_roots.iter().any(within) {
             return true;
         }

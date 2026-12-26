@@ -902,7 +902,7 @@ fn static_member_library_classes(
     let mut seen_paths: rustc_hash::FxHashSet<Vec<SmolStr>> = rustc_hash::FxHashSet::default();
     let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
     for file in workspace_files.iter() {
-        if !scope.has_own_file(db, file.file_id(db)) {
+        if !scope.has_file(db, file.file_id(db)) {
             continue;
         }
         for path in file_imported_class_paths(db, *file).iter() {
