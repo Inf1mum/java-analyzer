@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use base_db::{workspace, Db, FileKind, ModuleId, ResourceFile, SourceFile};
+use base_db::{workspace, Db, FileKind, ModuleId, ResourceFile, SourceFile, WindowScope};
 use smol_str::SmolStr;
 
 use crate::{
@@ -121,18 +121,24 @@ pub fn library_identity(db: &dyn Db, class: ClassId) -> Option<(SmolStr, Option<
     Some((class.binary_name(db), library))
 }
 
-/// 平台 `platform` 的类路径上的类 `binary_name`（类路径上第一个）在编号更小的平台上也有。
+/// 平台 `platform` 的类路径上的类 `binary_name`（`scope` 里的第一个）在编号更小的平台上也有。
 /// 各平台的类合在一起列出时用它去重。
-pub fn is_on_earlier_platform(db: &dyn Db, platform: Platform, binary_name: &str) -> bool {
+pub fn is_on_earlier_platform(
+    db: &dyn Db,
+    platform: Platform,
+    binary_name: &str,
+    scope: WindowScope,
+) -> bool {
     if platform.0 == 0 {
         return false;
     }
     let first = workspace(db)
         .class_paths(db)
         .containers_of(platform.0, binary_name)
-        .next();
+        .find(|container| scope.has_container(db, *container));
     first.is_some_and(|container| {
-        (0..platform.0).any(|p| {
+        let mut earlier = (0..platform.0).filter(|p| scope.has_platform(db, *p));
+        earlier.any(|p| {
             let mut same = containers_on(db, container, binary_name, Platform(p));
             same.next().is_some()
         })

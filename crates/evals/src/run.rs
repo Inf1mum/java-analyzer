@@ -625,7 +625,7 @@ impl Checker<'_> {
             ..Change::default()
         });
         let found = host
-            .analysis()
+            .analysis(ide::WindowScope::All)
             .find_all_refs(
                 FilePosition {
                     file_id: stub_id,
@@ -1560,7 +1560,7 @@ impl Checker<'_> {
                     ..Change::default()
                 });
                 let unresolved: Vec<String> = host
-                    .analysis()
+                    .analysis(ide::WindowScope::All)
                     .diagnostics(FileId(0), &DiagnosticsConfig::default())
                     .map_err(|_| CANCELLED)?
                     .into_iter()
@@ -1675,7 +1675,7 @@ pub fn run_scenario(env: &Env, scenario: &Scenario) -> ScenarioResult {
     let checker = Checker {
         scenario,
         loaded: &loaded,
-        analysis: loaded.host.analysis(),
+        analysis: loaded.host.analysis(ide::WindowScope::All),
     };
 
     let mut failures = Vec::new();

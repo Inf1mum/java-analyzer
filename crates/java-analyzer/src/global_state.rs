@@ -11,7 +11,10 @@ use std::{
 };
 
 use anyhow::Context;
-use base_db::{ProjectGraph, SourceRootKind};
+use base_db::{
+    DependencyTarget, ModuleId, ProjectGraph, SourceRootKind, WindowFiles, WindowProject,
+    WindowScope,
+};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -348,11 +351,15 @@ pub struct GlobalState {
     roots: Vec<PathBuf>,
     /// 每个客户端声明的根目录：某个根不再被任何客户端引用时卸载它对应的工程
     client_roots: FxHashMap<ClientId, Vec<PathBuf>>,
+    /// 各个窗口的范围，见 [`Self::update_scopes`]
+    windows: FxHashMap<ClientId, (Arc<WindowProject>, WindowFiles)>,
     /// 每个打开的文件由哪些客户端打开：最后一个关闭或断开时才放掉编辑器里的文本
     open_by: FxHashMap<PathBuf, FxHashSet<ClientId>>,
     /// 已经从工作区移除、等下一次工程导入完成后清掉的根
     unload_roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
+    /// 各个打开的根带来 `project` 里的哪些模块
+    root_modules: project_model::RootModules,
     /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
     base_project: Arc<ProjectGraph>,
     /// 客户端通过 `java-analyzer/replaceLibraries` 提供的外部库
@@ -445,9 +452,11 @@ impl GlobalState {
             signatures: Arc::default(),
             roots: Vec::new(),
             client_roots: FxHashMap::default(),
+            windows: FxHashMap::default(),
             open_by: FxHashMap::default(),
             unload_roots: Vec::new(),
             project: Arc::new(ProjectGraph::default()),
+            root_modules: Default::default(),
             base_project: Arc::new(ProjectGraph::default()),
             library_snapshot: library_snapshot::Snapshot::default(),
             managed_fingerprint: None,
@@ -513,8 +522,12 @@ impl GlobalState {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_in(self.scope_of(self.current_client))
+    }
+
+    fn snapshot_in(&self, scope: WindowScope) -> Snapshot {
         Snapshot {
-            analysis: self.host.analysis(),
+            analysis: self.host.analysis(scope),
             config: self.config.clone(),
             lang: base_db::lang(),
             vfs: self.vfs.clone(),
@@ -527,7 +540,7 @@ impl GlobalState {
 
     /// 针对某个客户端生成的快照：配置和界面语言都取该客户端自己的。
     fn snapshot_for(&self, client: ClientId) -> Snapshot {
-        let mut snapshot = self.snapshot();
+        let mut snapshot = self.snapshot_in(self.scope_of(Some(client)));
         if let Some(config) = self.client_configs.get(&client) {
             snapshot.config = config.clone();
         }
@@ -537,6 +550,131 @@ impl GlobalState {
             .copied()
             .unwrap_or_else(base_db::lang);
         snapshot
+    }
+
+    /// 客户端 `client` 看得到的范围。不是 daemon 时进程只属于一个窗口，不用筛。
+    fn scope_of(&self, client: Option<ClientId>) -> WindowScope {
+        if !self.daemon {
+            return WindowScope::All;
+        }
+        client.map_or(WindowScope::Nothing, |client| {
+            self.host.window_scope(client.0)
+        })
+    }
+
+    /// 按各个窗口现在的根更新它们的范围。根变了当场就更新，不等重新导入：
+    /// 别的窗口已经导入的根马上看得到，移除的根马上看不到。
+    fn update_scopes(&mut self) {
+        if !self.daemon {
+            return;
+        }
+        let windows = self.client_roots.iter().map(|(client, roots)| {
+            let own = self.window_project(roots);
+            let files = WindowFiles {
+                roots: roots.iter().map(|root| base_db::root_dir(root)).collect(),
+                open: self.open_outside(*client, &own),
+            };
+            (*client, (Arc::new(own), files))
+        });
+        self.windows = windows.collect();
+        self.apply_windows();
+    }
+
+    /// 当前窗口打开（`open`）或关闭了 `path`。只看这一个文件：上千个模块时整个重算要几十毫秒。
+    fn update_open_file(&mut self, path: &Path, open: bool) {
+        let window = self.current_client.and_then(|id| self.windows.get(&id));
+        let Some((own, _)) = window else {
+            return;
+        };
+        let outside = open && self.is_outside(path, own);
+        let file_id = self
+            .vfs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_id(path);
+        let window = self.current_client.and_then(|id| self.windows.get_mut(&id));
+        let (Some((_, files)), Some(file_id)) = (window, file_id) else {
+            return;
+        };
+        let changed = match outside {
+            true => files.open.insert(file_id),
+            false => files.open.remove(&file_id),
+        };
+        if changed {
+            self.apply_windows();
+        }
+    }
+
+    fn apply_windows(&mut self) {
+        let mut windows: Vec<_> = self
+            .windows
+            .iter()
+            .map(|(client, (own, files))| (client.0, own.clone(), files.clone()))
+            .collect();
+        windows.sort_by_key(|(client, ..)| *client);
+        self.host.set_windows(windows);
+    }
+
+    /// 打开了 `roots` 的窗口的工程。
+    fn window_project(&self, roots: &[PathBuf]) -> WindowProject {
+        let mut own = WindowProject {
+            modules: self.root_modules.modules_of(roots).collect(),
+            ..WindowProject::default()
+        };
+        let mut pending: Vec<ModuleId> = own.modules.iter().copied().collect();
+        while let Some(module) = pending.pop() {
+            let module = self.project.module(module);
+            for dependency in module.dependencies.iter().chain(&module.replaced_jars) {
+                match dependency.target {
+                    // 库在平台 0 上的容器编号就是它的 `LibraryId`
+                    DependencyTarget::Library(library) => {
+                        own.libraries.extend(self.class_path.library_of(library.0));
+                    }
+                    DependencyTarget::Module(module) | DependencyTarget::ModuleTests(module) => {
+                        if !own.modules.contains(&module) && own.linked.insert(module) {
+                            pending.push(module);
+                        }
+                    }
+                }
+            }
+        }
+        let own_roots = own.modules.iter();
+        let own_roots = own_roots.flat_map(|module| &self.project.module(*module).source_roots);
+        let own_roots: FxHashSet<&Path> = own_roots.map(|root| root.path.as_path()).collect();
+        for (index, module) in self.project.modules.iter().enumerate() {
+            if !own.modules.contains(&ModuleId(index as u32)) {
+                let shared = module.source_roots.iter().map(|root| root.path.as_path());
+                let shared = shared.filter(|root| own_roots.contains(root));
+                own.shared_roots.extend(shared.map(base_db::root_dir));
+            }
+        }
+        own
+    }
+
+    /// 有窗口的根只对应一个工程，但导入时还没有找过它的兄弟模块。
+    fn lacks_siblings(&self) -> bool {
+        let mut windows = self.client_roots.values();
+        windows.any(|roots| self.root_modules.lacks_siblings(roots))
+    }
+
+    /// `client` 开着的、不在自己模块里的 Java 文件。
+    fn open_outside(&self, client: ClientId, own: &WindowProject) -> FxHashSet<FileId> {
+        let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+        self.open_by
+            .iter()
+            .filter(|(path, owners)| owners.contains(&client) && self.is_outside(path, own))
+            .filter_map(|(path, _)| vfs.file_id(path))
+            .collect()
+    }
+
+    /// `path` 是不在 `own` 的模块里的 Java 文件。
+    fn is_outside(&self, path: &Path, own: &WindowProject) -> bool {
+        path.extension().is_some_and(|ext| ext == "java")
+            && !self.libraries.is_library_path(path)
+            && self
+                .project
+                .source_root_of(path)
+                .is_none_or(|(module, _)| !own.modules.contains(&module))
     }
 
     pub fn run(
@@ -818,6 +956,7 @@ impl GlobalState {
             }
         }
         let had_roots = self.client_roots.remove(&client).is_some();
+        self.update_scopes();
         if self.daemon && self.clients.lock().unwrap().is_empty() {
             // daemon 先留着：等空闲超时再退出。期间重开的窗口（同一根）可直接复用已导入
             // 工程；只有新客户端声明不同根时，`sync_roots` 才会把旧根卸载。
@@ -985,8 +1124,9 @@ impl GlobalState {
         let engine_reload = was_engine && config.project_model_differs_from(&previous_engine);
         // 没有声明根的窗口不带来工程：daemon 的当前目录是最早那个窗口的，和它无关
         self.client_roots.insert(client, declared_roots(&params));
+        self.update_scopes();
         let (added, removed) = self.sync_roots();
-        let changed = added || !removed.is_empty();
+        let changed = added || !removed.is_empty() || (!self.loading && self.lacks_siblings());
         if !removed.is_empty() {
             self.queue_unload(removed);
         }
@@ -1872,6 +2012,7 @@ impl GlobalState {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(file_id, ide::SignatureTracker::new());
+                self.update_open_file(&path, true);
                 if empty {
                     self.fill_new_file(path);
                 }
@@ -1893,7 +2034,7 @@ impl GlobalState {
                 };
                 let mut text = current.to_string();
                 // 数据库里还是编辑之前的文本：第一处修改直接用它的语法树记录签名
-                let analysis = self.host.analysis();
+                let analysis = self.host.analysis(self.scope_of(self.current_client));
                 let in_db = analysis
                     .file_text(file_id)
                     .ok()
@@ -1942,6 +2083,7 @@ impl GlobalState {
                     return;
                 };
                 self.release_open(&path, self.current_client.unwrap_or(ClientId(0)));
+                self.update_open_file(&path, false);
                 self.semantic_tokens.remove(&p.text_document.uri);
                 if !self.config.pull_diagnostics {
                     self.notify::<notif::PublishDiagnostics>(lsp_types::PublishDiagnosticsParams {
@@ -2004,11 +2146,13 @@ impl GlobalState {
                         }
                     }
                 }
+                self.update_scopes();
                 let (added, removed_roots) = self.sync_roots();
                 if !removed_roots.is_empty() {
                     self.queue_unload(removed_roots.clone());
                 }
-                if added || !removed_roots.is_empty() {
+                let lacks_siblings = !self.loading && self.lacks_siblings();
+                if added || !removed_roots.is_empty() || lacks_siblings {
                     self.start_project_load();
                 }
             }
@@ -2120,6 +2264,7 @@ impl GlobalState {
             class_paths: Some(class_path),
             ..Change::default()
         });
+        self.update_scopes();
         self.refresh_client();
     }
 
@@ -2774,6 +2919,9 @@ impl GlobalState {
         // 快照里的库不在 base_project 里：挂上的源码包在合并之后也要应用
         self.attach_sources_to_libraries(&mut graph);
         self.project = Arc::new(graph);
+        self.root_modules = project.root_modules;
+        // 导入期间窗口的根变了、并集没变：这次导入没有替它找兄弟模块
+        self.reload_requested |= self.lacks_siblings();
         // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
         if self.library_snapshot.is_empty() {
             self.class_path = Arc::new(class_path);
@@ -2893,6 +3041,7 @@ impl GlobalState {
             )),
         };
         self.host.apply_change(change);
+        self.update_scopes();
         self.end_progress(LOAD_TOKEN, None);
         // 导入期间存起来的请求；客户端已经取消、关闭或发起过 shutdown 的不再处理，
         // 按发起请求的客户端逐个派发（响应要回到对应的窗口）
@@ -2975,7 +3124,8 @@ impl GlobalState {
         }
         self.priming = true;
         self.begin_progress(INDEX_TOKEN, base_db::trs!("建立索引", "Indexing"));
-        let analysis = self.host.analysis();
+        // 整个进程只预热一次，只建各个窗口共用的索引
+        let analysis = self.host.analysis(WindowScope::All);
         let lang = base_db::lang();
         let tx = self.task_tx.clone();
         self.pool.spawn(Tier::Background, move || {
@@ -3141,6 +3291,7 @@ impl GlobalState {
                         project: Some(self.project.clone()),
                         class_paths: Some(self.class_path.clone()),
                     });
+                    self.update_scopes();
                     self.refresh_client();
                 }
                 self.respond_to(client, Response::new_ok(id, result));
@@ -3301,6 +3452,66 @@ mod tests {
             .take_changes()
             .iter()
             .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
+    }
+
+    /// 重建类路径后库的编号可能变（两个 jar 变成了同一个文件）：范围要跟着换。
+    #[cfg(unix)]
+    #[test]
+    fn scopes_follow_a_rebuilt_class_path() {
+        let dir = std::env::temp_dir().join(format!("ja-rebuilt-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = ["one", "two"].map(|name| dir.join(name));
+        for root in &roots {
+            let class = crate::tests::class_bytes("p/FreshInJar");
+            crate::tests::write_jar(&root.join("lib.jar"), &[("p/FreshInJar.class", class)]);
+            let config = "[[module]]\nname = \"app\"\nclasspath = [\"lib.jar\"]\n";
+            std::fs::write(root.join("java-analyzer.toml"), config).unwrap();
+        }
+        let windows = roots.clone().map(|root| vec![root]);
+        let options = project_model::LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        let loaded = project_model::load_window_projects(&windows, &options);
+        // 几个平台时才认同一个文件的 jar
+        let plan = base_db::PlatformPlan {
+            jdks: vec![base_db::JdkInfo {
+                home: dir.join("jdk"),
+                version: 21,
+                java_version: "21".to_owned(),
+                src_zip: None,
+            }],
+            api_releases: vec![None, None],
+            ..Default::default()
+        };
+        let config = Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        );
+        let mut state = GlobalState::new_daemon(config, Default::default(), Duration::ZERO);
+        state.project = Arc::new(loaded.graph);
+        state.root_modules = loaded.root_modules;
+        state.class_path = Arc::new(project_model::build_class_paths(&state.project, &plan));
+        state.client_roots.insert(ClientId(1), windows[1].clone());
+        state.host.apply_change(Change {
+            project: Some(state.project.clone()),
+            class_paths: Some(state.class_path.clone()),
+            ..Change::default()
+        });
+        state.update_scopes();
+        let found = |state: &GlobalState| {
+            let analysis = state.host.analysis(state.scope_of(Some(ClientId(1))));
+            let symbols = analysis.workspace_symbols("FreshInJar", 10).unwrap();
+            symbols.len()
+        };
+        assert_eq!(found(&state), 1);
+        std::fs::remove_file(roots[1].join("lib.jar")).unwrap();
+        std::os::unix::fs::symlink(roots[0].join("lib.jar"), roots[1].join("lib.jar")).unwrap();
+        state.reload_class_path();
+        assert_eq!(found(&state), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

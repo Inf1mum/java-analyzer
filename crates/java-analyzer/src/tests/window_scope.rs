@@ -1,0 +1,777 @@
+//! `--shared` 的 daemon 里每个窗口只看得到自己的工程：两个窗口一起开，结果和各开一个进程时一样。
+
+use super::*;
+
+const CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+const JAR_CONFIG: &str =
+    "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/deps.jar\"]\n";
+
+fn daemon() -> SharedDaemon {
+    SharedDaemon::start_detached(Duration::from_secs(2))
+}
+
+fn project(files: &[(String, String)]) -> TempProject {
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+    TempProject::new(&files)
+}
+
+fn file(path: impl Into<String>, text: impl Into<String>) -> (String, String) {
+    (path.into(), text.into())
+}
+
+/// `count` 个文件，每个在自己的包里声明一个公开类 `name`（`{n}` 换成序号）。
+fn crowd(root: &str, count: usize, name: &str) -> Vec<(String, String)> {
+    (0..count)
+        .map(|n| {
+            let name = name.replace("{n}", &format!("{n:04}"));
+            file(
+                format!("{root}/src/crowd/p{n}/{name}.java"),
+                format!("package crowd.p{n};\n\npublic class {name} {{\n}}\n"),
+            )
+        })
+        .collect()
+}
+
+/// 等这个窗口的根导入完：`projectClasspath` 在导入期间推迟回答。
+fn wait_imported(client: &mut Client, root: &Path) {
+    let uri = Url::from_file_path(root).unwrap();
+    let id = client.send_request("java-analyzer/projectClasspath", json!({ "uri": uri }));
+    client.wait_response(&id);
+}
+
+fn connect(daemon: &SharedDaemon, root: &Path) -> Client {
+    let mut client = daemon.connect(root);
+    wait_imported(&mut client, root);
+    client
+}
+
+/// `workspace/symbol` 的结果：名字和文件。
+fn symbols(client: &mut Client, query: &str) -> Vec<(String, String)> {
+    let found = client.request_raw("workspace/symbol", json!({ "query": query }));
+    let found = found.as_array().cloned().unwrap_or_default();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    found
+        .iter()
+        .map(|symbol| (text(&symbol["name"]), text(&symbol["location"]["uri"])))
+        .collect()
+}
+
+/// 名字里有 `query` 的结果（模糊检索还会给出 JDK 里不相干的类），按名字排序。
+fn names(client: &mut Client, query: &str) -> Vec<String> {
+    let query_lower = query.to_lowercase();
+    let mut names: Vec<String> = symbols(client, query)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.to_lowercase().contains(&query_lower))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `text` 里 `needle` 之后的补全。
+fn completions(client: &mut Client, url: &Url, text: &str, needle: &str) -> Vec<String> {
+    let result = client.request_raw(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(text, needle, 0, needle.len() as u32),
+        }),
+    );
+    let items = result["items"].as_array().cloned().unwrap_or_default();
+    let label = |item: &Value| item["label"].as_str().unwrap().to_owned();
+    items.iter().map(label).collect()
+}
+
+fn change_folders(client: &Client, added: &[&Path], removed: &[&Path]) {
+    let folders = |paths: &[&Path]| -> Vec<Value> {
+        let folder =
+            |path: &&Path| json!({ "uri": Url::from_file_path(path).unwrap(), "name": "" });
+        paths.iter().map(folder).collect()
+    };
+    client.notify_raw(
+        "workspace/didChangeWorkspaceFolders",
+        json!({ "event": { "added": folders(added), "removed": folders(removed) } }),
+    );
+}
+
+fn close(client: &Client, url: &Url) {
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": url } }),
+    );
+}
+
+/// 另一个窗口里排在前面的类、端点超过一次返回的上限时，不能把自己的挤掉。
+#[test]
+fn symbols_and_endpoints_are_not_crowded_out() {
+    let endpoints: String = (0..200)
+        .map(|n| format!("    @GetMapping(\"/api/{n}\")\n    void e{n}() {{}}\n"))
+        .collect();
+    let mut files = crowd("other", 200, "Wotsit");
+    files.extend([
+        file("other/java-analyzer.toml", CONFIG),
+        file(
+            "other/src/web/Other.java",
+            format!("package web;\n\n@RestController\nclass Other {{\n{endpoints}}}\n"),
+        ),
+        file("own/java-analyzer.toml", CONFIG),
+        file(
+            "own/src/own/WotsitOwn.java",
+            "package own;\n\npublic class WotsitOwn {\n    void wotsitMember() {}\n}\n",
+        ),
+        file(
+            "own/src/web/Own.java",
+            "package web;\n\n@RestController\nclass Own {\n    @GetMapping(\"/api/own/orders\")\n    void own() {}\n}\n",
+        ),
+    ]);
+    let project = project(&files);
+    let daemon = daemon();
+    let mut other = connect(&daemon, &project.path("other"));
+    let mut own = connect(&daemon, &project.path("own"));
+
+    assert_eq!(names(&mut own, "Wotsit"), ["WotsitOwn"]);
+    assert_eq!(names(&mut own, "wotsit"), ["WotsitOwn", "wotsitMember"]);
+    assert_eq!(names(&mut own, "/api"), ["GET /api/own/orders"]);
+    let others = names(&mut other, "Wotsit");
+    assert_eq!(others.len(), 128);
+    assert!(others.iter().all(|name| name == "Wotsit"), "{others:?}");
+    drop((other, own));
+    daemon.join();
+}
+
+/// 未导入的类型和静态成员的补全：300 个对 1 个。
+#[test]
+fn completion_is_not_crowded_out() {
+    let main = "package own;\n\nclass Main {\n    Object a = Crowd;\n    Object b = crowdSt;\n}\n";
+    let mut files = crowd("other", 300, "Crowd{n}");
+    for (_, text) in &mut files {
+        *text = text.replace(
+            "{\n}",
+            "{\n    public static int crowdStatic() { return 1; }\n}",
+        );
+    }
+    files.extend([
+        file("other/java-analyzer.toml", CONFIG),
+        file("own/java-analyzer.toml", CONFIG),
+        file("own/src/own/Main.java", main),
+        file(
+            "own/src/lib/CrowdOwnLonger.java",
+            "package lib;\n\npublic class CrowdOwnLonger {\n    public static int crowdStaticOwn() { return 1; }\n}\n",
+        ),
+    ]);
+    let project = project(&files);
+    let daemon = daemon();
+    let other = connect(&daemon, &project.path("other"));
+    let mut own = connect(&daemon, &project.path("own"));
+    let url = project.url("own/src/own/Main.java");
+    own.open(&url, main);
+
+    let types = completions(&mut own, &url, main, "= Crowd");
+    assert_eq!(types, ["CrowdOwnLonger"]);
+    let members = completions(&mut own, &url, main, "= crowdSt");
+    assert!(
+        members
+            .iter()
+            .any(|label| label.starts_with("crowdStaticOwn")),
+        "{members:?}"
+    );
+    drop((other, own));
+    daemon.join();
+}
+
+/// 自动计算整个工程诊断的文件数上限只算自己的文件，也只报自己的。
+#[test]
+fn workspace_diagnostics_count_own_files() {
+    let mut files = crowd("other", 3001, "Bulk{n}");
+    let broken = "package own;\n\nclass Broken {\n    int x = ;\n}\n";
+    files.extend([
+        file("other/java-analyzer.toml", CONFIG),
+        file("own/java-analyzer.toml", CONFIG),
+        file("own/src/own/Broken.java", broken),
+        file("third/java-analyzer.toml", CONFIG),
+        file("third/src/own/Broken.java", broken),
+    ]);
+    let project = project(&files);
+    let daemon = daemon();
+    let third = connect(&daemon, &project.path("third"));
+    let mut own = connect(&daemon, &project.path("own"));
+    let reported = |client: &mut Client| -> Vec<Value> {
+        let report = client.request_raw("workspace/diagnostic", json!({ "previousResultIds": [] }));
+        let items = report["items"].as_array().cloned().unwrap_or_default();
+        items.iter().map(|item| item["uri"].clone()).collect()
+    };
+    let expected = [json!(project.url("own/src/own/Broken.java"))];
+    assert_eq!(reported(&mut own), expected);
+    let mut other = connect(&daemon, &project.path("other"));
+    assert_eq!(reported(&mut own), expected);
+    assert!(reported(&mut other).is_empty());
+    drop((other, own, third));
+    daemon.join();
+}
+
+/// 同一个工程的两份检出：同名的类各自只看到自己那份。
+#[test]
+fn two_checkouts_with_the_same_classes() {
+    let same = "package app;\n\npublic class SameName {\n    void sameMember() {}\n}\n";
+    let project = project(&[
+        file("one/java-analyzer.toml", CONFIG),
+        file("one/src/app/SameName.java", same),
+        file("two/java-analyzer.toml", CONFIG),
+        file("two/src/app/SameName.java", same),
+    ]);
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let mut two = connect(&daemon, &project.path("two"));
+    for (client, root) in [(&mut one, "one"), (&mut two, "two")] {
+        let url = project.url(&format!("{root}/src/app/SameName.java"));
+        for name in ["SameName", "sameMember"] {
+            assert_eq!(symbols(client, name), [(name.to_owned(), url.to_string())]);
+        }
+    }
+    drop((one, two));
+    daemon.join();
+}
+
+/// 只有另一个窗口依赖的 jar 不列；两边的 jar 里有同名的类时各自给自己的那份。
+#[test]
+fn library_classes_follow_the_dependencies_of_the_window() {
+    let main = "package own;\n\nclass Main {\n    Object a = Needle;\n}\n";
+    let twin = "package both;\n\npublic class Twin {}\n";
+    let masked = "package both;\n\npublic class Masked {}\n";
+    let project = project(&[
+        file("other/java-analyzer.toml", JAR_CONFIG),
+        file("other/src/both/Twin.java", twin),
+        file("other/src/both/Masked.java", masked),
+        file("own/java-analyzer.toml", JAR_CONFIG),
+        file("own/src/both/Twin.java", twin),
+        file("own/src/own/Main.java", main),
+    ]);
+    let both = ["both/Shared", "both/Twin"].map(str::to_owned);
+    let mut other_classes: Vec<String> = (0..300).map(|n| format!("p{n}/Needle")).collect();
+    other_classes.extend(both.clone());
+    let mut own_classes = vec!["dep/NeedleOwn".to_owned(), "both/Masked".to_owned()];
+    own_classes.extend(both);
+    for (root, classes) in [("other", &other_classes), ("own", &own_classes)] {
+        let entries: Vec<(String, Vec<u8>)> = classes
+            .iter()
+            .map(|name| (format!("{name}.class"), class_bytes(name)))
+            .collect();
+        let entries: Vec<(&str, Vec<u8>)> =
+            entries.iter().map(|(n, b)| (&**n, b.clone())).collect();
+        write_jar(&project.path(&format!("{root}/lib/deps.jar")), &entries);
+    }
+    let daemon = daemon();
+    let mut other = connect(&daemon, &project.path("other"));
+    let mut own = connect(&daemon, &project.path("own"));
+    let url = project.url("own/src/own/Main.java");
+    own.open(&url, main);
+
+    let needles = names(&mut own, "Needle");
+    assert_eq!(needles, ["NeedleOwn"]);
+    assert_eq!(completions(&mut own, &url, main, "= Needle"), ["NeedleOwn"]);
+    let found = |client: &mut Client, query: &str| -> Vec<String> {
+        let mut found = symbols(client, query);
+        found.retain(|(name, _)| name == query);
+        found.into_iter().map(|(_, uri)| uri).collect()
+    };
+    let shared = [&mut other, &mut own].map(|client| found(client, "Shared"));
+    assert_eq!(shared.each_ref().map(Vec::len), [1, 1], "{shared:?}");
+    assert_ne!(shared[0], shared[1], "两个窗口打开的是同一个 jar 里的类");
+    // 自己的源码和 jar 里都有：和单独打开时一样，两条都指向源码
+    for (client, root) in [(&mut other, "other"), (&mut own, "own")] {
+        let source = project
+            .url(&format!("{root}/src/both/Twin.java"))
+            .to_string();
+        assert_eq!(found(client, "Twin"), [source.clone(), source]);
+    }
+    // 源码只在别的窗口里：自己的是 jar 里那一份
+    let masked = found(&mut own, "Masked");
+    assert_eq!(masked.len(), 1, "{masked:?}");
+    assert!(!masked[0].contains("/src/both/"), "{masked:?}");
+    drop((other, own));
+    daemon.join();
+}
+
+/// 没有 import 的静态成员只来自自己的文件 import 过的类：别的窗口 import 过的不算。
+#[test]
+fn static_members_come_from_the_imports_of_the_window() {
+    let own_main = "package own;\n\nclass Main {\n    Object a = newFixedThreadP;\n}\n";
+    let other_main = "package app;\n\nimport java.util.concurrent.Executors;\n\nclass A {\n    Object a = newFixedThreadP;\n    Object b = Executors.class;\n}\n";
+    let project = project(&[
+        file("other/java-analyzer.toml", CONFIG),
+        file("other/src/app/A.java", other_main),
+        file("own/java-analyzer.toml", CONFIG),
+        file("own/src/own/Main.java", own_main),
+    ]);
+    let daemon = daemon();
+    let mut other = connect(&daemon, &project.path("other"));
+    let mut own = connect(&daemon, &project.path("own"));
+    let other_url = project.url("other/src/app/A.java");
+    let own_url = project.url("own/src/own/Main.java");
+    other.open(&other_url, other_main);
+    own.open(&own_url, own_main);
+    let cursor = "= newFixedThreadP";
+    assert!(!completions(&mut other, &other_url, other_main, cursor).is_empty());
+    assert_eq!(completions(&mut own, &own_url, own_main, cursor), [""; 0]);
+    drop((other, own));
+    daemon.join();
+}
+
+/// 两个窗口的 jar 里有同名的类 `api/C{n}`：每份各有一个静态方法，名字由 `method(窗口, n)` 给。返回
+/// `own` 里在 `cursor` 处的补全。`own` 后打开，主副本是 `other` 的那份。
+fn static_completions_with_two_versions(
+    count: usize,
+    method: impl Fn(&str, usize) -> String,
+    prefix: &str,
+) -> Vec<String> {
+    let imports: String = (0..count).map(|n| format!("import api.C{n};\n")).collect();
+    let main = format!("package own;\n\n{imports}\nclass Main {{\n    Object a = {prefix};\n}}\n");
+    let project = project(&[
+        file("other/java-analyzer.toml", JAR_CONFIG),
+        file("other/src/own/Main.java", &*main),
+        file("own/java-analyzer.toml", JAR_CONFIG),
+        file("own/src/own/Main.java", &*main),
+    ]);
+    for root in ["other", "own"] {
+        let classes: Vec<(String, Vec<u8>)> = (0..count)
+            .map(|n| {
+                let name = format!("api/C{n}");
+                let method = method(root, n);
+                let method = Some((&*method, "()V", 0x0009));
+                let bytes = class_bytes_full(&name, 0x0021, "java/lang/Object", &[], method);
+                (format!("{name}.class"), bytes)
+            })
+            .collect();
+        let classes: Vec<(&str, Vec<u8>)> =
+            classes.iter().map(|(n, b)| (&**n, b.clone())).collect();
+        write_jar(&project.path(&format!("{root}/lib/deps.jar")), &classes);
+    }
+    let daemon = daemon();
+    let other = connect(&daemon, &project.path("other"));
+    let mut own = connect(&daemon, &project.path("own"));
+    let url = project.url("own/src/own/Main.java");
+    own.open(&url, &main);
+    let found = completions(&mut own, &url, &main, &format!("= {prefix}"));
+    drop((other, own));
+    daemon.join();
+    found
+}
+
+/// 别的窗口的 jar 版本更新、多出来的静态成员不占名额。
+#[test]
+fn static_members_of_another_version_take_no_places() {
+    let method = |root: &str, n: usize| match (root, n) {
+        ("own", 0) => "zqNewOwnMember".to_owned(),
+        ("own", _) => "unrelated".to_owned(),
+        _ => "zqNewA".to_owned(),
+    };
+    let found = static_completions_with_two_versions(30, method, "zqNew");
+    assert_eq!(found, ["zqNewOwnMember"]);
+}
+
+/// 只有自己的 jar 版本才有的静态成员也列得出来。
+#[test]
+fn static_members_only_in_the_own_version_are_offered() {
+    let method = |root: &str, _: usize| format!("zq{root}Only");
+    let found = static_completions_with_two_versions(1, method, "zqownO");
+    assert_eq!(found, ["zqownOnly"]);
+}
+
+/// 同一个目录开两个窗口都看得到；后来的窗口不触发导入，第一个请求就要有结果。
+#[test]
+fn same_folder_in_two_windows() {
+    let project = project(&[
+        file("same/java-analyzer.toml", CONFIG),
+        file(
+            "same/src/app/InSame.java",
+            "package app;\n\nclass InSame {}\n",
+        ),
+        file("other/java-analyzer.toml", CONFIG),
+        file(
+            "other/src/app/InOther.java",
+            "package app;\n\nclass InOther {}\n",
+        ),
+    ]);
+    let daemon = daemon();
+    let other = connect(&daemon, &project.path("other"));
+    let mut first = connect(&daemon, &project.path("same"));
+    let mut second = daemon.connect(&project.path("same"));
+    for client in [&mut second, &mut first] {
+        assert_eq!(names(client, "InSame"), ["InSame"]);
+        assert_eq!(names(client, "InOther"), [""; 0]);
+    }
+    drop((first, other));
+    wait_for_client_count(&daemon, 1);
+    assert_eq!(names(&mut second, "InSame"), ["InSame"]);
+    drop(second);
+    daemon.join();
+}
+
+/// 一个根在另一个根里：外层的导入不带进来的模块，外层看不到；内层看不到外层的。
+#[test]
+fn nested_root_belongs_to_its_own_window() {
+    let project = project(&[
+        file("outer/java-analyzer.toml", CONFIG),
+        file(
+            "outer/src/app/InOuter.java",
+            "package app;\n\nclass InOuter {}\n",
+        ),
+        file("outer/tools/inner/java-analyzer.toml", CONFIG),
+        file(
+            "outer/tools/inner/src/app/InInner.java",
+            "package app;\n\nclass InInner {}\n",
+        ),
+    ]);
+    let daemon = daemon();
+    let mut outer = connect(&daemon, &project.path("outer"));
+    let mut inner = connect(&daemon, &project.path("outer/tools/inner"));
+    assert_eq!(names(&mut outer, "InOuter"), ["InOuter"]);
+    assert_eq!(names(&mut outer, "InInner"), [""; 0]);
+    assert_eq!(names(&mut inner, "InInner"), ["InInner"]);
+    assert_eq!(names(&mut inner, "InOuter"), [""; 0]);
+    drop((outer, inner));
+    daemon.join();
+}
+
+/// 工程聚合到根外面的模块（`../lib`）只属于聚合它的窗口。
+#[test]
+fn module_aggregated_from_outside_belongs_to_the_importing_window() {
+    let project = project(&[
+        file(
+            "app/java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nsources = [\"src\"]\n\n[[module]]\nname = \"lib\"\nroot = \"../lib\"\nsources = [\"src\"]\n",
+        ),
+        file("app/src/app/InApp.java", "package app;\n\nclass InApp {}\n"),
+        file("lib/src/lib/InLib.java", "package lib;\n\nclass InLib {}\n"),
+        file("other/java-analyzer.toml", CONFIG),
+        file("other/src/app/InOther.java", "package app;\n\nclass InOther {}\n"),
+    ]);
+    let daemon = daemon();
+    let mut app = connect(&daemon, &project.path("app"));
+    let mut other = connect(&daemon, &project.path("other"));
+    assert_eq!(names(&mut app, "InLib"), ["InLib"]);
+    assert_eq!(names(&mut other, "InLib"), [""; 0]);
+    drop((app, other));
+    daemon.join();
+}
+
+/// 一个窗口的几个根合在一起看；移除、加入、离线在处理那个消息时就生效，不等重新导入。
+#[test]
+fn scope_follows_the_roots_of_the_window() {
+    let config = |root: &str| file(format!("{root}/java-analyzer.toml"), CONFIG);
+    let class = |root: &str, name: &str| {
+        file(
+            format!("{root}/src/app/{name}.java"),
+            format!("package app;\n\nclass {name} {{}}\n"),
+        )
+    };
+    let project = project(&[
+        config("a"),
+        class("a", "ProbeAlpha"),
+        config("b"),
+        class("b", "ProbeBeta"),
+        config("c"),
+        class("c", "ProbeGamma"),
+    ]);
+    let [a, b, c] = ["a", "b", "c"].map(|root| project.path(root));
+    let daemon = daemon();
+    let mut first = connect(&daemon, &a);
+    let mut second = connect(&daemon, &c);
+    change_folders(&first, &[&b], &[]);
+    wait_imported(&mut first, &b);
+    assert_eq!(names(&mut first, "Probe"), ["ProbeAlpha", "ProbeBeta"]);
+    assert_eq!(names(&mut second, "Probe"), ["ProbeGamma"]);
+
+    // 加入一个别的窗口已经导入的根，再移除：都不需要重新导入
+    change_folders(&second, &[&a], &[]);
+    assert_eq!(names(&mut second, "Probe"), ["ProbeAlpha", "ProbeGamma"]);
+    change_folders(&second, &[], &[&a]);
+    assert_eq!(names(&mut second, "Probe"), ["ProbeGamma"]);
+
+    // 离线的窗口空出来的编号给新窗口用，不能带着原来的内容
+    drop(second);
+    wait_for_client_count(&daemon, 1);
+    let mut third = daemon.connect(&b);
+    assert_eq!(names(&mut third, "Probe"), ["ProbeBeta"]);
+    assert_eq!(names(&mut first, "Probe"), ["ProbeAlpha", "ProbeBeta"]);
+    drop((first, third));
+    daemon.join();
+}
+
+/// 不属于任何模块的文件：根目录包含它的窗口和开着它的窗口看得到。
+#[test]
+fn loose_files_belong_to_their_root_and_to_the_windows_that_opened_them() {
+    let loose = "class LooseInRoot {}\n";
+    let stray = "class StrayOutside {\n    InOwn own;\n    InOther other;\n}\n";
+    let project = project(&[
+        file("own/java-analyzer.toml", CONFIG),
+        file(
+            "own/src/app/InOwn.java",
+            "package app;\n\npublic class InOwn {}\n",
+        ),
+        file("own/scratch/LooseInRoot.java", loose),
+        file("other/java-analyzer.toml", CONFIG),
+        file(
+            "other/src/app/InOther.java",
+            "package app;\n\npublic class InOther {}\n",
+        ),
+        file("outside/StrayOutside.java", stray),
+    ]);
+    let daemon = daemon();
+    let mut own = connect(&daemon, &project.path("own"));
+    let mut other = connect(&daemon, &project.path("other"));
+    let loose_url = project.url("own/scratch/LooseInRoot.java");
+    let stray_url = project.url("outside/StrayOutside.java");
+
+    own.open(&loose_url, loose);
+    own.open(&stray_url, stray);
+    assert_eq!(names(&mut own, "LooseInRoot"), ["LooseInRoot"]);
+    assert_eq!(names(&mut own, "StrayOutside"), ["StrayOutside"]);
+    assert_eq!(names(&mut other, "LooseInRoot"), [""; 0]);
+    assert_eq!(names(&mut other, "StrayOutside"), [""; 0]);
+
+    // 导入修复也只提供自己的类
+    let titles = |client: &mut Client, needle: &str| -> Vec<String> {
+        let at = position_of(stray, needle, 0, 1);
+        let actions = client.request_raw(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": stray_url },
+                "range": { "start": at, "end": at },
+                "context": { "diagnostics": [] },
+            }),
+        );
+        let titles = actions.as_array().unwrap().iter();
+        let titles = titles.filter_map(|action| action["title"].as_str());
+        titles
+            .filter(|title| title.starts_with("Import "))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(titles(&mut own, "InOwn"), ["Import app.InOwn"]);
+    assert_eq!(titles(&mut own, "InOther"), [""; 0]);
+
+    other.open(&loose_url, loose);
+    assert_eq!(names(&mut other, "LooseInRoot"), ["LooseInRoot"]);
+    close(&other, &loose_url);
+    assert_eq!(names(&mut other, "LooseInRoot"), [""; 0]);
+    assert_eq!(names(&mut own, "LooseInRoot"), ["LooseInRoot"]);
+    // 没有窗口开着它：根目录包含它的窗口还看得到
+    close(&own, &stray_url);
+    assert_eq!(names(&mut own, "StrayOutside"), [""; 0]);
+    other.open(&loose_url, loose);
+    // 两个连接之间没有先后：先等 `other` 的打开处理完
+    assert_eq!(names(&mut other, "LooseInRoot"), ["LooseInRoot"]);
+    close(&own, &loose_url);
+    assert_eq!(names(&mut own, "LooseInRoot"), ["LooseInRoot"]);
+    drop((own, other));
+    daemon.join();
+}
+
+/// 没有命令行 Maven 时按 pom 自己解析。
+fn maven(daemon: &SharedDaemon, root: &Path) -> Client {
+    let options = json!({ "maven": { "useCli": false } });
+    daemon.connect_with(root, json!({}), options, None)
+}
+
+/// `group` 里的一个模块，依赖同组的 `dependencies`；`parent` 是 pom 里继承的部分。
+fn pom(group: &str, parent: &str, artifact: &str, dependencies: &[&str]) -> String {
+    let dependencies: String = dependencies
+        .iter()
+        .map(|artifact| {
+            format!(
+                "<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version></dependency>"
+            )
+        })
+        .collect();
+    format!(
+        "<project><modelVersion>4.0.0</modelVersion>{parent}<groupId>{group}</groupId>\
+         <artifactId>{artifact}</artifactId><version>1</version>\
+         <dependencies>{dependencies}</dependencies></project>"
+    )
+}
+
+/// 自己的模块链接到的模块只在别的窗口里打开：代码解析得到它，按名字也列得出来，它依赖的也是。
+/// 但它的文件不是这个窗口的，不算进整个工程的诊断。
+#[test]
+fn modules_linked_from_another_window_are_listed_but_not_diagnosed() {
+    let main = "package web;\n\nclass Web {\n    Object a = CoreTh;\n    Object b = coreStat;\n    CoreThing c;\n}\n";
+    let project = project(&[
+        file("base/pom.xml", pom("ja.linked", "", "base", &[])),
+        file(
+            "base/src/main/java/base/BaseThing.java",
+            "package base;\n\npublic class BaseThing {}\n",
+        ),
+        file("core/pom.xml", pom("ja.linked", "", "core", &["base"])),
+        file(
+            "core/src/main/java/core/CoreThing.java",
+            "package core;\n\npublic class CoreThing {\n    public static int coreStatic() { return 1; }\n}\n",
+        ),
+        file(
+            "core/src/main/java/core/BrokenCore.java",
+            "package core;\n\nclass BrokenCore {\n    int x = ;\n}\n",
+        ),
+        file("web/pom.xml", pom("ja.linked", "", "web", &["core"])),
+        file("web/src/main/java/web/Web.java", main),
+    ]);
+    let [base, core, web] = ["base", "core", "web"].map(|root| project.path(root));
+    let daemon = daemon();
+    let mut all = maven(&daemon, &web);
+    change_folders(&all, &[&core, &base], &[]);
+    wait_imported(&mut all, &base);
+    let mut own = maven(&daemon, &web);
+    wait_imported(&mut own, &web);
+    let url = project.url("web/src/main/java/web/Web.java");
+    own.open(&url, main);
+
+    assert_eq!(completions(&mut own, &url, main, "= CoreTh"), ["CoreThing"]);
+    let members = completions(&mut own, &url, main, "= coreStat");
+    assert!(
+        members.iter().any(|label| label.starts_with("coreStatic")),
+        "{members:?}"
+    );
+    assert_eq!(names(&mut own, "CoreThing"), ["CoreThing"]);
+    assert_eq!(names(&mut own, "BaseThing"), ["BaseThing"]);
+    let at = position_of(main, "CoreThing c", 0, 1);
+    let actions = own.request_raw(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": url },
+            "range": { "start": at, "end": at },
+            "context": { "diagnostics": [] },
+        }),
+    );
+    let mut titles = actions.as_array().unwrap().iter();
+    assert!(
+        titles.any(|action| action["title"] == "Import core.CoreThing"),
+        "{actions}"
+    );
+    let diagnosed = |client: &mut Client| -> Vec<String> {
+        let report = client.request_raw("workspace/diagnostic", json!({ "previousResultIds": [] }));
+        let items = report["items"].as_array().cloned().unwrap_or_default();
+        let uri = |item: &Value| item["uri"].as_str().unwrap().to_owned();
+        let mut uris: Vec<String> = items.iter().map(uri).collect();
+        uris.sort();
+        uris
+    };
+    let broken = project.url("core/src/main/java/core/BrokenCore.java");
+    assert_eq!(diagnosed(&mut own), [url.to_string()]);
+    assert_eq!(diagnosed(&mut all), [broken.to_string(), url.to_string()]);
+    drop((all, own));
+    daemon.join();
+}
+
+/// 只打开一个模块的窗口要补进兄弟模块，即使这个模块早就由打开了几个根的窗口导入过：根的并集没变
+/// 也要再导入。`before`、`after` 是窗口先后打开的根。
+fn siblings_after(before: &[&str], after: &[&str], wait: bool) -> Vec<String> {
+    let parent = "<parent><groupId>ja.sib</groupId><artifactId>parent</artifactId><version>1</version></parent>";
+    let project = project(&[
+        file("app/pom.xml", pom("ja.sib", parent, "app", &[])),
+        file("lib/pom.xml", pom("ja.sib", parent, "lib", &[])),
+        file("util/pom.xml", pom("ja.sib", parent, "util", &[])),
+        file(
+            "util/src/main/java/util/UtilSibling.java",
+            "package util;\n\npublic class UtilSibling {}\n",
+        ),
+    ]);
+    let [app, lib] = ["app", "lib"].map(|root| project.path(root));
+    let path = |root: &&str| project.path(root);
+    let daemon = daemon();
+    let mut both = maven(&daemon, &app);
+    change_folders(&both, &[&lib], &[]);
+    if wait {
+        wait_imported(&mut both, &lib);
+    }
+    let mut own = maven(&daemon, &path(&before[0]));
+    let differ = |a: &[&str], b: &[&str]| -> Vec<PathBuf> {
+        a.iter()
+            .filter(|root| !b.contains(root))
+            .map(path)
+            .collect()
+    };
+    let added = differ(before, &before[..1]);
+    change_folders(&own, &added.iter().map(|p| &**p).collect::<Vec<_>>(), &[]);
+    let removed = differ(before, after);
+    if !removed.is_empty() {
+        // 先导入完，移除时根的并集不变
+        wait_imported(&mut own, &path(&before[0]));
+        change_folders(&own, &[], &removed.iter().map(|p| &**p).collect::<Vec<_>>());
+    }
+    wait_imported(&mut own, &path(&after[0]));
+    let found = names(&mut own, "UtilSibling");
+    drop((both, own));
+    daemon.join();
+    found
+}
+
+#[test]
+fn a_single_module_opened_after_several_roots_gets_its_siblings() {
+    assert_eq!(siblings_after(&["app"], &["app"], true), ["UtilSibling"]);
+}
+
+#[test]
+fn a_single_module_opened_during_the_import_gets_its_siblings() {
+    assert_eq!(siblings_after(&["app"], &["app"], false), ["UtilSibling"]);
+}
+
+#[test]
+fn a_window_left_with_one_module_gets_its_siblings() {
+    let found = siblings_after(&["app", "lib"], &["app"], true);
+    assert_eq!(found, ["UtilSibling"]);
+}
+
+/// 两份检出里同名的契约接口路由不同：实现类只有自己那份接口的路由。
+#[test]
+fn routes_are_combined_within_the_window() {
+    let files = ["one", "two"].map(|root| {
+        [
+            file(format!("{root}/java-analyzer.toml"), CONFIG),
+            file(
+                format!("{root}/src/api/OrdersApi.java"),
+                format!("package api;\n\npublic interface OrdersApi {{\n    @GetMapping(\"/{root}/orders\")\n    String list();\n}}\n"),
+            ),
+            file(
+                format!("{root}/src/web/OrdersController.java"),
+                "package web;\n\nimport api.OrdersApi;\n\n@RestController\npublic class OrdersController implements OrdersApi {\n    public String list() { return \"\"; }\n}\n",
+            ),
+        ]
+    });
+    let project = project(&files.concat());
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let mut two = connect(&daemon, &project.path("two"));
+    for (client, root) in [(&mut one, "one"), (&mut two, "two")] {
+        assert_eq!(names(client, "/orders"), [format!("GET /{root}/orders")]);
+    }
+    drop((one, two));
+    daemon.join();
+}
+
+/// 两个窗口的模块写了同一个源码目录：文件只归先导入的那个模块，两个窗口都要看得到。
+#[test]
+fn a_source_directory_declared_by_two_windows_belongs_to_both() {
+    let project = project(&[
+        file("other/java-analyzer.toml", CONFIG),
+        file(
+            "shared/src/shared/InShared.java",
+            "package shared;\n\npublic class InShared {}\n",
+        ),
+    ]);
+    let shared = project.path("shared/src");
+    for root in ["one", "two"] {
+        let config = format!("[[module]]\nname = \"app\"\nsources = [{shared:?}]\n");
+        std::fs::create_dir_all(project.path(root)).unwrap();
+        let path = project.path(&format!("{root}/java-analyzer.toml"));
+        std::fs::write(path, config).unwrap();
+    }
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let mut two = connect(&daemon, &project.path("two"));
+    let mut other = connect(&daemon, &project.path("other"));
+    assert_eq!(names(&mut one, "InShared"), ["InShared"]);
+    assert_eq!(names(&mut two, "InShared"), ["InShared"]);
+    assert_eq!(names(&mut other, "InShared"), [""; 0]);
+    drop((one, two, other));
+    daemon.join();
+}

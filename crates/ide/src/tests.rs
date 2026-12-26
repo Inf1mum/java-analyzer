@@ -1403,7 +1403,7 @@ fn assist(fx: &Fixture, id: &str) -> Option<String> {
         file_id,
         range: TextRange::empty(offset),
     };
-    let found = crate::assists::assists(&fx.db, range)
+    let found = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .find(|a| a.id == id)?;
     Some(apply_change(fx, &found.change).remove(0).1)
@@ -1528,6 +1528,7 @@ class Wrong {}
             file_id,
             range: TextRange::empty(offset),
         },
+        crate::WindowScope::All,
     );
     let found = assists
         .iter()
@@ -1547,6 +1548,7 @@ class Wrong {}
             file_id,
             range: TextRange::empty(class_offset.into()),
         },
+        crate::WindowScope::All,
     );
     assert!(
         !elsewhere.iter().any(|a| a.id == "move_to_package"),
@@ -1580,6 +1582,7 @@ class Wrong {}
             file_id,
             range: TextRange::empty(offset),
         },
+        crate::WindowScope::All,
     );
     assert!(
         !assists.iter().any(|a| a.id == "move_to_package"),
@@ -2402,7 +2405,7 @@ fn import_candidates(fx: &Fixture) -> Vec<String> {
         file_id,
         range: TextRange::empty(offset),
     };
-    crate::assists::assists(&fx.db, range)
+    crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .filter(|a| a.id == "add_import")
         .map(|a| a.label.rsplit(' ').next().unwrap().to_owned())
@@ -2479,7 +2482,11 @@ fn more_import_candidates(
         .to(std::sync::Arc::new(class_paths));
     let (_, file_id, offset) = fx.position();
     let range = TextRange::empty(offset);
-    let assists = crate::assists::assists(&fx.db, crate::FileRange { file_id, range });
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange { file_id, range },
+        crate::WindowScope::All,
+    );
     let first = assists.iter().filter(|a| a.id == "add_import").count();
     assert!(first <= 8, "{first}");
     let more: Vec<String> = assists
@@ -2655,7 +2662,7 @@ fn assist_add_import_on_annotation_without_annotation_type_keeps_create_annotati
         file_id,
         range: TextRange::empty(offset),
     };
-    let create = crate::assists::assists(&fx.db, range)
+    let create = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .find(|a| a.id == "create_annotation")
         .expect("没有注解类型时应当提供新建注解");
@@ -3067,7 +3074,7 @@ fn assist_implement_methods_in_an_abstract_class_is_generate_not_a_fix() {
         file_id,
         range: TextRange::empty(offset),
     };
-    let found = crate::assists::assists(&fx.db, range)
+    let found = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .find(|a| a.id == "implement_methods")
         .expect("an abstract class can implement its interfaces' methods");
@@ -3233,7 +3240,7 @@ fn assist_extract_variable() {
         file_id: fx.file().file_id,
         range: TextRange::new(start.into(), (start + 5).into()),
     };
-    let found = crate::assists::assists(&fx.db, range)
+    let found = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .find(|a| a.id == "extract_variable")
         .expect("选中的表达式可以提取");
@@ -3623,7 +3630,7 @@ fn assist_on_selection_nth(source: &str, needle: &str, id: &str, nth: usize) -> 
         file_id: fx.file().file_id,
         range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
     };
-    let found = crate::assists::assists(&fx.db, range)
+    let found = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .filter(|a| a.id == id)
         .nth(nth)?;
@@ -3638,7 +3645,7 @@ fn assist_labels_on_selection(source: &str, needle: &str, id: &str) -> Vec<Strin
         file_id: fx.file().file_id,
         range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
     };
-    crate::assists::assists(&fx.db, range)
+    crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .filter(|a| a.id == id)
         .map(|a| a.label)
@@ -4024,7 +4031,7 @@ fn assist_extract_variable_replace_all_from_later_occurrence() {
         file_id: fx.file().file_id,
         range: TextRange::new(start.into(), (start + "ctx.req()".len() as u32).into()),
     };
-    let found: Vec<_> = crate::assists::assists(&fx.db, range)
+    let found: Vec<_> = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .filter(|a| a.id == "extract_variable")
         .collect();
@@ -4054,7 +4061,7 @@ fn extract_variable_at(source: &str, needle: &str, index: usize) -> Vec<(String,
         file_id: fx.file().file_id,
         range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
     };
-    crate::assists::assists(&fx.db, range)
+    crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .filter(|a| a.id == "extract_variable")
         .map(|a| (a.label.clone(), apply_change(&fx, &a.change).remove(0).1))
@@ -4174,7 +4181,7 @@ class Main { int f() { return Util.twice(1, 2) + Util.twice(3, 4); } }
         file_id,
         range: TextRange::empty(offset),
     };
-    let found = crate::assists::assists(&fx.db, range)
+    let found = crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .find(|a| a.id == "remove_unused_parameter")
         .expect("未使用的形参可以删除");
@@ -6484,7 +6491,7 @@ mod class_path_reads_in_queries {
         });
         // 设置文件的诊断要读 jar 里的元数据，模块导入要读模块声明
         let file = if resources { config_id } else { FileId(0) };
-        let analysis = host.analysis();
+        let analysis = host.analysis(crate::WindowScope::All);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
@@ -6808,7 +6815,7 @@ class OkUse {
         )))),
         ..Change::default()
     });
-    let analysis = host.analysis();
+    let analysis = host.analysis(crate::WindowScope::All);
     let diags = |path: &str| {
         let file = ids[path];
         let text = analysis.file_text(file).unwrap().unwrap();
@@ -7011,7 +7018,7 @@ class SamePackage {
         )))),
         ..Change::default()
     });
-    let analysis = host.analysis();
+    let analysis = host.analysis(crate::WindowScope::All);
     let inaccessible = |path: &str| -> Vec<String> {
         let file = ids[path];
         let text = analysis.file_text(file).unwrap().unwrap();
@@ -7159,7 +7166,7 @@ fn unimported_types_complete_from_the_module_library_version() {
         offset: ((text.find("RequestB").unwrap() + "RequestB".len()) as u32).into(),
     };
     let items = host
-        .analysis()
+        .analysis(crate::WindowScope::All)
         .completions(position, &CompletionConfig::default())
         .unwrap()
         .items;
@@ -7178,7 +7185,7 @@ fn assists_with_id(fx: &Fixture, id: &str) -> Vec<(String, String)> {
         file_id,
         range: TextRange::empty(offset),
     };
-    crate::assists::assists(&fx.db, range)
+    crate::assists::assists(&fx.db, range, crate::WindowScope::All)
         .into_iter()
         .filter(|a| a.id == id)
         .map(|a| {

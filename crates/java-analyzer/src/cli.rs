@@ -367,7 +367,7 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
     }
     let mut host = AnalysisHost::new();
     host.apply_change(change);
-    let analysis = host.analysis();
+    let analysis = host.analysis(ide::WindowScope::All);
 
     let start = Instant::now();
     let (_, symbols) = analysis.prime_caches()?;
@@ -1280,7 +1280,8 @@ fn edit_latencies(
             ..Change::default()
         });
         let start = Instant::now();
-        host.analysis().diagnostics(file_id, &config)?;
+        host.analysis(ide::WindowScope::All)
+            .diagnostics(file_id, &config)?;
         opened.push(start.elapsed());
         let dependent = find_dependent(files, file_id, &original_text);
 
@@ -1294,7 +1295,7 @@ fn edit_latencies(
             };
             // 原文本上把各个请求都算一遍：编辑发生在"文件已经分析过"的状态上
             let warm = |host: &AnalysisHost| -> anyhow::Result<()> {
-                let analysis = host.analysis();
+                let analysis = host.analysis(ide::WindowScope::All);
                 analysis.diagnostics(file_id, &config)?;
                 analysis.highlight(file_id, None)?;
                 analysis.inlay_hints(file_id, Some(visible_range(&original_text, plan.cursor)))?;
@@ -1357,7 +1358,7 @@ fn edit_latencies(
             for (i, (durations, request)) in requests.iter_mut().enumerate() {
                 warm(&*host)?;
                 set_text(&mut *host, idx, edited.clone());
-                let analysis = host.analysis();
+                let analysis = host.analysis(ide::WindowScope::All);
                 if i == 0 {
                     checks_before = ide::diagnostics_timing::totals();
                 }
@@ -1397,7 +1398,7 @@ fn edit_latencies(
             // 失效范围：编辑后当前文件和依赖文件的诊断各让多少个体重新推断
             warm(&*host)?;
             set_text(&mut *host, idx, edited.clone());
-            let analysis = host.analysis();
+            let analysis = host.analysis(ide::WindowScope::All);
             let (bodies, executions) = analysis.record_executions(|a| {
                 a.diagnostics(file_id, &config)?;
                 a.body_count(file_id)

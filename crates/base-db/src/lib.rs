@@ -12,6 +12,7 @@ mod interner;
 mod line_idx;
 mod parse_cache;
 mod project;
+mod window_scope;
 
 use std::{path::Path, sync::Arc};
 
@@ -30,6 +31,7 @@ pub use crate::{
         Compilation, CompiledDir, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId,
         ModuleData, ModuleId, PathFilter, ProjectGraph, Scope, SourceRoot, SourceRootKind,
     },
+    window_scope::{ScopeContents, WindowFiles, WindowProject, WindowScope},
 };
 
 #[salsa::db]
@@ -76,6 +78,11 @@ pub fn file_dir(path: &str) -> smol_str::SmolStr {
         Some(idx) => smol_str::SmolStr::new(path[..idx].trim_end_matches('/')),
         None => smol_str::SmolStr::default(),
     }
+}
+
+/// 目录 `root` 本身写成 [`file_dir`] 的形式。
+pub fn root_dir(root: &std::path::Path) -> smol_str::SmolStr {
+    file_dir(&root.join("_").to_string_lossy())
 }
 
 /// 目录 `dir` 是否就是 `ancestor` 或在它下面（两者都是 [`file_dir`] 的形式）。

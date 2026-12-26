@@ -371,10 +371,10 @@ fn unimported_qualifier_members(
         return;
     }
     let db = ctx.db;
-    let mut classes: Vec<ClassId> = source_type_index(db, ctx.platform)
+    let mut classes: Vec<ClassId> = source_type_index(db, ctx.platform, ctx.window)
         .exact(name)
         .into_iter()
-        .chain(binary_class_index(db, ctx.platform).exact(db, name))
+        .chain(binary_class_index(db, ctx.platform).exact(db, ctx.window, name))
         .filter_map(|entry| match entry.def {
             Definition::Class(class) => {
                 hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))
@@ -588,6 +588,7 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
     let hits = search_static_members(
         db,
         ctx.platform,
+        ctx.window,
         &ctx.prefix,
         UNIMPORTED_STATIC_LIMIT * UNIMPORTED_STATIC_OVERFETCH,
     );
@@ -878,14 +879,14 @@ pub(crate) fn types_in_scope(
         return;
     }
     let limit = ctx.config.unimported_limit;
-    let source = source_type_index(db, ctx.platform);
+    let source = source_type_index(db, ctx.platform, ctx.window);
     let binary = binary_class_index(db, ctx.platform);
     // `@` 后面只能写注解：在截断之前就筛掉普通类。短前缀命中的普通类成千上万，截断之后再筛，
     // 前 `limit` 个可能一个注解都不剩
     let accepts = |kind| location != TypeLocation::Annotation || kind == SymbolKind::Annotation;
     // 库里的类在索引里只记主副本：换成这个文件看得到的那一份（各模块可以依赖同一个库的不同版本）
     let binary_hits = binary
-        .search_kinds(db, &ctx.prefix, limit, accepts)
+        .search_kinds(db, ctx.window, &ctx.prefix, limit, accepts)
         .into_iter()
         .filter_map(|(fuzzy, name, mut entry)| {
             if let Definition::Class(class) = &mut entry.def {

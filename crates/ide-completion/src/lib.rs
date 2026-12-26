@@ -16,7 +16,7 @@ mod templates;
 #[cfg(test)]
 mod tests;
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{Definition, FieldId, MethodId};
 use ide_db::SymbolKind;
 use syntax::TextSize;
@@ -84,11 +84,12 @@ pub fn completions(
     file: SourceFile,
     offset: TextSize,
     config: &CompletionConfig,
+    window: WindowScope,
 ) -> CompletionList {
     if let Some(list) = spring::complete(db, file, offset) {
         return list;
     }
-    let Some(ctx) = CompletionContext::new(db, file, offset, config) else {
+    let Some(ctx) = CompletionContext::new(db, file, offset, config, window) else {
         return CompletionList::default();
     };
     let mut acc = Completions::default();

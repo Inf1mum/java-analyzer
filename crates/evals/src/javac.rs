@@ -809,7 +809,7 @@ struct OurOutput {
 
 fn our_diagnostics(env: &Env, file_name: &str, text: &str) -> OurOutput {
     let host = env.load(&[(format!("/{file_name}"), text.to_owned())]);
-    let analysis = host.analysis();
+    let analysis = host.analysis(ide::WindowScope::All);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         analysis
             .diagnostics(FileId(0), &DiagnosticsConfig::default())
