@@ -4819,12 +4819,11 @@ impl InferCtx<'_> {
                                 break 'operands None;
                             };
                             if operand_ty.contains_unknown()
-                                || is_subtype(db, self.platform, &operand_ty, &target)
+                                || is_subtype(db, self.platform, operand_ty, &target)
                             {
                                 break 'operands None;
                             }
-                            let Some(subst) =
-                                self.poly_call_adapt(operand, &operand_ty, &target, 0)
+                            let Some(subst) = self.poly_call_adapt(operand, operand_ty, &target, 0)
                             else {
                                 break 'operands None;
                             };
@@ -4833,7 +4832,7 @@ impl InferCtx<'_> {
                                 if let Some(Ty::Class(_, first_args)) = crate::subtype::find_super(
                                     db,
                                     self.platform,
-                                    &operand_ty,
+                                    operand_ty,
                                     *ret_class,
                                 ) {
                                     if ret_args.len() == first_args.len() {
@@ -6160,9 +6159,7 @@ impl InferCtx<'_> {
         if let ast::Expr::ConditionalExpr(cond) = &expr {
             for arm in [cond.then_expr(), cond.else_expr()].into_iter().flatten() {
                 let arm = paren_transparent(&arm)?;
-                let Some(arm_ty) = self.result.type_of(arm.syntax().text_range()) else {
-                    return None;
-                };
+                let arm_ty = self.result.type_of(arm.syntax().text_range())?;
                 if arm_ty.is_primitive() {
                     return None;
                 }
@@ -6170,7 +6167,7 @@ impl InferCtx<'_> {
                 {
                     continue;
                 }
-                self.poly_call_adapt(&arm, &arm_ty, target, depth)?;
+                self.poly_call_adapt(&arm, arm_ty, target, depth)?;
             }
             return Some(Subst::empty());
         }
