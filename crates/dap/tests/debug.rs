@@ -3925,6 +3925,89 @@ fn replaced_exception_event_does_not_stop_at_a_later_exception() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const UTF16_LITERAL_JAVA: &str = r#"package demo;
+public class LiteralUnits {
+    public static void main(String[] args) {
+        String text = "old";
+        System.out.println("stop");
+        System.out.println(text.length());
+    }
+}
+"#;
+
+#[test]
+fn evaluate_and_set_java_utf16_literals() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("java-utf16-literals");
+    let source = dir.join("src/demo/LiteralUnits.java");
+    write(&source, UTF16_LITERAL_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = UTF16_LITERAL_JAVA
+        .lines()
+        .position(|line| line.contains("System.out.println(\"stop\")"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.LiteralUnits", "projectRoot": dir,
+            "classPaths": [out], "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let reference = &scopes["scopes"][0]["variablesReference"];
+    let set = client.response(
+        "setVariable",
+        json!({
+            "variablesReference": reference, "name": "text", "value": r#""\uD83D\uDE00""#,
+        }),
+    );
+    assert_eq!(set["success"], json!(true), "{set}");
+    assert_eq!(client.evaluate(frame, "text.length()"), "2");
+    assert_eq!(client.evaluate(frame, "text.codePointAt(0)"), "128512");
+    for (expression, expected) in [
+        (r"(int) '\uD800'", "55296"),
+        (r"(int) '\uDC00'", "56320"),
+        (r#""\uD83D\uDE00".length()"#, "2"),
+        (r#""\uD83D\uDE00".codePointAt(0)"#, "128512"),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+    // The assignment shortcut must decode ordinary escapes the same way.
+    for (input, expected) in [
+        (r#""\141\n\u0041""#, [97, 10, 65]),
+        (r#""\b\f\s""#, [8, 12, 32]),
+        (r#""abc""#, [97, 98, 99]),
+    ] {
+        let set = client.response(
+            "setVariable",
+            json!({"variablesReference": reference, "name": "text", "value": input}),
+        );
+        assert_eq!(set["success"], json!(true), "{set}");
+        assert_eq!(client.evaluate(frame, "text.length()"), "3");
+        for (index, unit) in expected.into_iter().enumerate() {
+            assert_eq!(
+                client.evaluate(frame, &format!("(int) text.charAt({index})")),
+                unit.to_string()
+            );
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const THREADS_JAVA: &str = r#"package demo;
 public class Threads {
     static volatile int ticks;
