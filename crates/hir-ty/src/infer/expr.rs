@@ -4805,9 +4805,8 @@ impl InferCtx<'_> {
                             if inner.type_arg_list().is_some() {
                                 break 'operands None;
                             }
-                            let Some(Resolution::Method(method)) = inner
-                                .name_ref()
-                                .and_then(|name| {
+                            let Some(Resolution::Method(method)) =
+                                inner.name_ref().and_then(|name| {
                                     self.result.resolution(name.syntax().text_range())
                                 })
                             else {
@@ -4831,14 +4830,12 @@ impl InferCtx<'_> {
                             };
                             let mut subst = subst;
                             if let Ty::Class(ret_class, ret_args) = &sig.ret {
-                                if let Some(Ty::Class(_, first_args)) =
-                                    crate::subtype::find_super(
-                                        db,
-                                        self.platform,
-                                        &operand_ty,
-                                        *ret_class,
-                                    )
-                                {
+                                if let Some(Ty::Class(_, first_args)) = crate::subtype::find_super(
+                                    db,
+                                    self.platform,
+                                    &operand_ty,
+                                    *ret_class,
+                                ) {
                                     if ret_args.len() == first_args.len() {
                                         for (arg, first_arg) in
                                             ret_args.iter().zip(first_args.iter())
