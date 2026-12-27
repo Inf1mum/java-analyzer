@@ -1227,6 +1227,38 @@ mod tests {
     }
 
     #[test]
+    fn mostly_unique_index_preserves_rare_duplicate_entries() {
+        let mut items: Vec<_> = (0..256)
+            .map(|i| (SmolStr::new(format!("Type{i:03}")), i))
+            .collect();
+        items.extend([
+            (SmolStr::new("Type050"), 256),
+            (SmolStr::new("type050"), 257),
+        ]);
+        let index = NameIndex::build(items.clone());
+        assert_eq!(
+            index.exact("Type050").map(|(_, i)| *i).collect::<Vec<_>>(),
+            [50, 256]
+        );
+        assert_eq!(
+            index.exact("type050").map(|(_, i)| *i).collect::<Vec<_>>(),
+            [257]
+        );
+        for query in ["t", "T", "type", "Type050", "050", "foo"] {
+            let mut expected: Vec<_> = items
+                .iter()
+                .filter_map(|(name, i)| fuzzy_score(query, name).map(|score| (score, name, i)))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            });
+            assert_eq!(index.search(query, 33), expected[..33.min(expected.len())]);
+        }
+    }
+
+    #[test]
     fn name_index_exact_returns_every_same_named_entry() {
         let mut items: Vec<(SmolStr, i32)> = (0..100).map(|i| (SmolStr::new("List"), i)).collect();
         items.push((SmolStr::new("list"), 100));
