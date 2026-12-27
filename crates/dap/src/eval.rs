@@ -401,27 +401,38 @@ pub fn binary(op: SyntaxKind, lhs: Value, rhs: Value) -> Result<Value, String> {
                 _ => return Err(bad()),
             })
         }
-        Numeric::Float | Numeric::Double => {
-            let (a, b) = (as_f64(&lhs).unwrap_or(0.0), as_f64(&rhs).unwrap_or(0.0));
-            let float = kind == Numeric::Float;
-            let (a, b) = if float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+        Numeric::Float => {
+            // Java promotes integral operands directly to float before the
+            // operation. Passing a long through double can round twice at a
+            // float midpoint and change arithmetic and comparisons.
+            let to_float = |value: &Value| match value {
+                Value::Float(value) => *value,
+                _ => as_i64(value).unwrap_or(0) as f32,
             };
-            let wrap = |v: f64| {
-                if float {
-                    Value::Float(v as f32)
-                } else {
-                    Value::Double(v)
-                }
-            };
+            let (a, b) = (to_float(&lhs), to_float(&rhs));
             Ok(match op {
-                PLUS => wrap(a + b),
-                MINUS => wrap(a - b),
-                STAR => wrap(a * b),
-                SLASH => wrap(a / b),
-                PERCENT => wrap(a % b),
+                PLUS => Value::Float(a + b),
+                MINUS => Value::Float(a - b),
+                STAR => Value::Float(a * b),
+                SLASH => Value::Float(a / b),
+                PERCENT => Value::Float(a % b),
+                LT => Value::Boolean(a < b),
+                GT => Value::Boolean(a > b),
+                LT_EQ => Value::Boolean(a <= b),
+                GT_EQ => Value::Boolean(a >= b),
+                EQ_EQ => Value::Boolean(a == b),
+                NEQ => Value::Boolean(a != b),
+                _ => return Err(bad()),
+            })
+        }
+        Numeric::Double => {
+            let (a, b) = (as_f64(&lhs).unwrap_or(0.0), as_f64(&rhs).unwrap_or(0.0));
+            Ok(match op {
+                PLUS => Value::Double(a + b),
+                MINUS => Value::Double(a - b),
+                STAR => Value::Double(a * b),
+                SLASH => Value::Double(a / b),
+                PERCENT => Value::Double(a % b),
                 LT => Value::Boolean(a < b),
                 GT => Value::Boolean(a > b),
                 LT_EQ => Value::Boolean(a <= b),
@@ -836,6 +847,99 @@ mod tests {
         // 没有指数、没有数字的不是浮点字面量
         assert!(is_rejected("0x1.8"));
         assert!(is_rejected("0xp1"));
+    }
+
+    #[test]
+    fn long_to_float_binary_promotion_rounds_directly() {
+        use SyntaxKind::*;
+        // At 2^54, the adjacent float values are 2^31 apart. One either
+        // side of their midpoint must round differently, even though both
+        // longs round to the same intermediate double. Expected IEEE bits
+        // were obtained from actual javac / Java 21.
+        let hi = Value::Long(18_014_399_583_223_809);
+        let lo = Value::Long(18_014_399_583_223_807);
+        let neg_hi = Value::Long(-18_014_399_583_223_809);
+        let neg_lo = Value::Long(-18_014_399_583_223_807);
+        for (value, bits) in [
+            (hi, 0x5a80_0001),
+            (lo, 0x5a80_0000),
+            (neg_hi, 0xda80_0001),
+            (neg_lo, 0xda80_0000),
+        ] {
+            let Value::Float(result) = binary(PLUS, value, Value::Float(0.0)).unwrap() else {
+                panic!("expected float");
+            };
+            assert_eq!(result.to_bits(), bits);
+        }
+        let upper = Value::Float(f32::from_bits(0x5a80_0001));
+        let lower = Value::Float(f32::from_bits(0x5a80_0000));
+        assert_eq!(binary(EQ_EQ, hi, upper).unwrap(), Value::Boolean(true));
+        assert_eq!(binary(LT, hi, upper).unwrap(), Value::Boolean(false));
+        assert_eq!(binary(GT, hi, lower).unwrap(), Value::Boolean(true));
+        assert_eq!(binary(MINUS, hi, upper).unwrap(), Value::Float(0.0));
+        // Double promotion still uses double precision.
+        assert_eq!(
+            binary(PLUS, hi, Value::Double(0.0)).unwrap(),
+            Value::Double(18_014_399_583_223_808.0)
+        );
+    }
+
+    #[test]
+    fn long_float_promotion_matches_java_midpoint_matrix() {
+        use SyntaxKind::*;
+        // Formula checked against 280 real JVM cases: the two adjacent
+        // floats for each tested exponent and low significand bit. Values
+        // immediately around their midpoint round toward the nearest value,
+        // with ties to even. Both signs expose asymmetric double rounding.
+        let mut cases = Vec::new();
+        for exponent in 53..=62 {
+            let base = 1i64 << exponent;
+            let ulp = 1i64 << (exponent - 23);
+            for bin in 0..2 {
+                let midpoint = base + i64::from(bin) * ulp + ulp / 2;
+                for offset in -3..=3 {
+                    let upper = offset > 0 || (offset == 0 && bin == 1);
+                    let bits = ((exponent + 127) as u32) << 23;
+                    let expected = bits + bin as u32 + u32::from(upper);
+                    cases.push((midpoint + offset, expected));
+                    cases.push((-(midpoint + offset), expected | 0x8000_0000));
+                }
+            }
+        }
+        // Ordinary and boundary controls also checked by javac / Java 21.
+        cases.extend([
+            (0, 0x0000_0000),
+            (1, 0x3f80_0000),
+            (-1, 0xbf80_0000),
+            (16_777_215, 0x4b7f_ffff),
+            (16_777_216, 0x4b80_0000),
+            (16_777_217, 0x4b80_0000),
+            (i64::MIN, 0xdf00_0000),
+            (i64::MAX, 0x5f00_0000),
+        ]);
+        let mut bit_misses = 0;
+        let mut comparison_misses = 0;
+        let mut subtraction_misses = 0;
+        for (n, bits) in cases {
+            let value = Value::Long(n);
+            let expected = Value::Float(f32::from_bits(bits));
+            let Value::Float(actual) = binary(PLUS, value, Value::Float(0.0)).unwrap() else {
+                panic!("expected float");
+            };
+            bit_misses += usize::from(actual.to_bits() != bits);
+            comparison_misses +=
+                usize::from(binary(EQ_EQ, value, expected).unwrap() != Value::Boolean(true));
+            comparison_misses +=
+                usize::from(binary(GT, value, expected).unwrap() != Value::Boolean(false));
+            let Value::Float(diff) = binary(MINUS, value, expected).unwrap() else {
+                panic!("expected float");
+            };
+            subtraction_misses += usize::from(diff.to_bits() != 0);
+        }
+        assert_eq!(
+            (bit_misses, comparison_misses, subtraction_misses),
+            (0, 0, 0)
+        );
     }
 
     #[test]
