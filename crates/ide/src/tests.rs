@@ -678,7 +678,6 @@ fn hover_lists_annotations_on_the_declaration() {
     }
 }
 
-/// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
 #[test]
 fn hover_decimal_float_constants_match_java_binary32_rounding() {
     let fx = fixture(
@@ -699,6 +698,7 @@ class HoverRounding {
     }
 }
 
+/// 枚举常量带上构造参数的原文，有类体时加 `{...}`，另起一行显示序数。
 #[test]
 fn hover_shows_enum_constant_arguments_and_ordinal() {
     let cases = [
@@ -6704,8 +6704,6 @@ fn references_to_varargs_overload_include_method_reference() {
     assert!(reference_lines(&fx, "f(Integer", false).is_empty());
 }
 
-/// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
-/// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
 #[test]
 fn hover_long_float_constant_promotion_matches_java() {
     let fx = fixture(
@@ -6727,6 +6725,8 @@ class LongFloatHover {
     }
 }
 
+/// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
+/// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
 #[test]
 fn binary_fields_without_constant_value_are_not_constant_expressions() {
     use std::{path::Path, sync::Arc};

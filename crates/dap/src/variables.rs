@@ -1055,7 +1055,6 @@ impl Session {
     }
 }
 
-/// 数组里客户端要的那一段 `(下标, 值)`：`start`、`count`，没有分页时最多 `MAX_ARRAY_ELEMENTS` 个。
 /// Interpret only a literal (optionally signed), without reading a frame or
 /// running a method. Explicit suffixes must participate in Java widening;
 /// an int constant can narrow to a representable byte or short.
@@ -1090,6 +1089,7 @@ fn typed_numeric_literal(text: &str, target: u8) -> Option<Value> {
     None
 }
 
+/// 数组里客户端要的那一段 `(下标, 值)`：`start`、`count`，没有分页时最多 `MAX_ARRAY_ELEMENTS` 个。
 fn array_slice(vm: &Vm, id: u64, args: &Json) -> anyhow::Result<Vec<(i64, Value)>> {
     let len = vm.array_length(id)? as i64;
     let start = args
