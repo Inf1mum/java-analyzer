@@ -17578,6 +17578,88 @@ class CD { static final int A = 1; void m(int x) { switch (x) { case A: break; c
         assert_eq!(duplicates, ["1", "2", "\"a\""], "{diags:?}");
     }
 
+    #[test]
+    fn duplicate_case_labels_compare_compatible_char_and_int_values() {
+        let diags = check(
+            r#"
+//- /Test.java
+class CA { void m(int x) { switch (x) { case 'a': break; case 97: break; } } }
+class CB { void m(char x) { switch (x) { case 97: break; case 'a': break; } } }
+class CC { void m(Character x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CD { void m(short x) { switch (x) { case 'a': break; case 97: break; } } }
+class CE { void m(Short x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CF { void m(byte x) { switch (x) { case 'a': break; case 97: break; } } }
+class CG { void m(Byte x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CH { void m(int x) { switch (x) { case (char)97: break; case 97: break; } } }
+class CI { void m(int x) { switch (x) { case 97: break; case (char)97: break; } } }
+class CJ { void m(char x) { switch (x) { case (char)65535: break; case 65535: break; } } }
+class CK { void m(int x) { switch (x) { case (char)(1 + 96): break; case 97: break; } } }
+class CL { void m(Integer x) { switch (x) { case 'a': break; case 97: break; default: break; } } }
+class CM { void m(int x) { switch (x) { case -1: break; case (char)65535: break; } } }
+class CN { void m(int x) { switch (x) { case 'a': break; case 98: break; } } }
+class CO { void m(String x) { switch (x) { case "a": break; case "97": break; } } }
+//- /java/lang/Short.java
+package java.lang;
+public final class Short {}
+//- /java/lang/Byte.java
+package java.lang;
+public final class Byte {}
+"#,
+        );
+        let duplicates: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            duplicates,
+            ["97", "'a'", "97", "97", "97", "97", "97", "97", "(char)97", "65535", "97"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_default_labels_include_combined_null_default() {
+        let diags = check(
+            r#"
+class CA { int f(Object x) { return switch(x) { case null, default -> 1; default -> 2; }; } }
+class CB { int f(Object x) { return switch(x) { default -> 1; case null, default -> 2; }; } }
+class CC { int f(Object x) { return switch(x) { case null, default -> 1; case null, default -> 2; }; } }
+class CD { int f(Object x) { return switch(x) { case null -> 1; case null, default -> 2; }; } }
+class CE { int f(Object x) { return switch(x) { case null, default -> 1; case null -> 2; }; } }
+class CF { int f(Object x) { return switch(x) { case String s -> 1; case null, default -> 2; }; } }
+class CG { int f(Object x) { return switch(x) { case null -> 1; default -> 2; }; } }
+class CH { int f(Object x) { return switch(x) { default -> 1; default -> 2; }; } }
+class CI { int f(Object x) { return switch(x) { case null, default -> 1; }; } }
+class CJ { int f(Object x) { return switch(x) { case null, default -> 1; case String s -> 2; }; } }
+"#,
+        );
+        let count = |code, text: &str| {
+            diags
+                .iter()
+                .filter(|(actual, actual_text)| *actual == code && actual_text == text)
+                .count()
+        };
+        assert_eq!(
+            count(DiagnosticCode::DuplicateCaseLabel, "default"),
+            4,
+            "{diags:?}"
+        );
+        assert_eq!(
+            count(DiagnosticCode::DuplicateCaseLabel, "null"),
+            3,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+                .count(),
+            2,
+            "{diags:?}"
+        );
+    }
+
     /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、
     /// 选择器的类型和显式类型实参都要对得上。
     #[test]

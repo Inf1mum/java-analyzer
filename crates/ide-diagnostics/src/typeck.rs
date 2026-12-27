@@ -2639,6 +2639,32 @@ fn is_statement_expression(expr: &ast::Expr) -> bool {
     }
 }
 
+/// The default token in a well-formed combined `case null, default` label.
+fn combined_default_range(label: &ast::SwitchLabel) -> Option<TextRange> {
+    let mut exprs = label.exprs();
+    let ast::Expr::Literal(null) = exprs.next()? else {
+        return None;
+    };
+    if null.kind() != Some(SyntaxKind::NULL_KW)
+        || exprs.next().is_some()
+        || label.patterns().next().is_some()
+        || label.guard().is_some()
+    {
+        return None;
+    }
+    let mut defaults = label
+        .syntax()
+        .children_with_tokens()
+        .filter(|element| element.kind() == SyntaxKind::DEFAULT_KW);
+    let range = defaults.next()?.text_range();
+    // Do not treat reordered or repeated tokens in a malformed label as
+    // another valid default; the structural check already handles those.
+    if defaults.next().is_some() || null.syntax().text_range().end() > range.start() {
+        return None;
+    }
+    Some(range)
+}
+
 /// 同一个 switch 里重复的常量标签（字面量、常量表达式、枚举常量、`default`）。
 fn duplicate_case_labels(
     db: &dyn Db,
@@ -2660,22 +2686,50 @@ fn duplicate_case_labels(
         .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
     {
         let mut seen: Vec<(Key, Option<String>)> = Vec::new();
-        let selector_unknown = selector_type_unknown(result, &block);
+        let selector = block
+            .parent()
+            .and_then(|switch| switch.children().find_map(ast::Expr::cast));
+        let selector_ty = selector
+            .as_ref()
+            .and_then(|selector| result.type_of(selector.syntax().text_range()));
+        let selector_unknown = selector_ty.is_some_and(Ty::is_unknown);
+        // A char and an int with the same value can denote the same case
+        // after assignment conversion. Keep their raw constant identities for
+        // other selectors, especially Integer, which does not accept char.
+        let integral_range = selector_ty
+            .and_then(|ty| match ty.unboxed(db)? {
+                PrimitiveType::Int if matches!(ty, Ty::Primitive(PrimitiveType::Int)) => {
+                    Some(i32::MIN..=i32::MAX)
+                }
+                PrimitiveType::Byte => Some(i32::from(i8::MIN)..=i32::from(i8::MAX)),
+                PrimitiveType::Short => Some(i32::from(i16::MIN)..=i32::from(i16::MAX)),
+                PrimitiveType::Char => Some(0..=i32::from(u16::MAX)),
+                _ => None,
+            })
+            .filter(|_| !selector_is_untrusted(db, &selector, selector_ty, &block));
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
             .filter_map(|c| c.label())
         {
-            if label.is_default() {
+            let standalone_default = label.is_default();
+            let default_range = if standalone_default {
+                Some(label.syntax().text_range())
+            } else {
+                combined_default_range(&label)
+            };
+            if let Some(range) = default_range {
                 if seen.iter().any(|(key, _)| *key == Key::Default) {
                     out.push(error(
-                        label.syntax().text_range(),
+                        range,
                         DiagnosticCode::DuplicateCaseLabel,
                         base_db::trs!("重复的 `default` 标签", "Duplicate `default` label")
                             .to_owned(),
                     ));
                 }
                 seen.push((Key::Default, None));
+            }
+            if standalone_default {
                 continue;
             }
             for expr in label.exprs() {
@@ -2684,7 +2738,19 @@ fn duplicate_case_labels(
                 let name = (selector_unknown && matches!(expr, ast::Expr::NameExpr(_)))
                     .then(|| expr.syntax().text().to_string());
                 match hir::expr_constant(db, result, expr.syntax()) {
-                    Some(value) => keys.push(Key::Constant(value)),
+                    Some(value) => {
+                        let value = match value {
+                            hir::Constant::Char(value)
+                                if integral_range
+                                    .as_ref()
+                                    .is_some_and(|range| range.contains(&i32::from(value))) =>
+                            {
+                                hir::Constant::Int(i32::from(value))
+                            }
+                            value => value,
+                        };
+                        keys.push(Key::Constant(value));
+                    }
                     None => {
                         if matches!(expr, ast::Expr::Literal(_) | ast::Expr::NameExpr(_)) {
                             keys.push(Key::Text(expr.syntax().text().to_string()));
