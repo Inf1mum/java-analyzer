@@ -17,32 +17,76 @@ use crate::{fuzzy::fuzzy_score, SymbolKind};
 
 /// 名字 → 条目 的模糊检索结构。
 pub struct NameIndex<T> {
-    /// 所有小写名字首尾相接；第 `i` 个名字是 `lowercased[offsets[i]..offsets[i + 1]]`
-    /// （全部名字的总长远小于 `u32::MAX` 字节）
+    /// Distinct folded names concatenated in index order. Each group shares
+    /// its byte prefilter and spans one or more entries.
     lowercased: Vec<u8>,
     offsets: Vec<u32>,
     /// 每个小写名字里出现过的字节（取低 5 位）。冲突只会让候选多做一次子序列检查。
     masks: Vec<u32>,
+    /// Entry offsets of the distinct folded-name groups, including a sentinel.
+    /// Empty for low-duplication indexes, which retain the original flat
+    /// scan and per-entry keys.
+    group_starts: Vec<u32>,
     /// 按小写名字排序；小写形式相同的挨在一起
     entries: Vec<(SmolStr, T)>,
 }
 
 impl<T> NameIndex<T> {
     pub fn build(items: Vec<(SmolStr, T)>) -> NameIndex<T> {
+        Self::build_inner(items, false)
+    }
+
+    fn build_grouped(items: Vec<(SmolStr, T)>) -> NameIndex<T> {
+        Self::build_inner(items, true)
+    }
+
+    fn build_inner(items: Vec<(SmolStr, T)>, allow_grouping: bool) -> NameIndex<T> {
         let mut keyed: Vec<(String, SmolStr, T)> = items
             .into_iter()
             .map(|(name, item)| (fold_symbol_name(&name), name, item))
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let duplicates = if allow_grouping {
+            keyed
+                .windows(2)
+                .filter(|pair| pair[0].0 == pair[1].0)
+                .count()
+        } else {
+            0
+        };
+        // Keep the original flat representation for type and completion
+        // indexes, and for source chunks with mostly unique names.
+        let grouped = duplicates > 0 && duplicates >= keyed.len().div_ceil(8);
+        let groups = if grouped {
+            keyed.len() - duplicates
+        } else {
+            keyed.len()
+        };
         let mut lowercased = Vec::new();
-        let mut offsets = Vec::with_capacity(keyed.len() + 1);
-        let mut masks = Vec::with_capacity(keyed.len());
+        let mut offsets = Vec::with_capacity(groups + 1);
+        let mut masks = Vec::with_capacity(groups);
+        let mut group_starts = Vec::with_capacity(if grouped { groups + 1 } else { 0 });
         offsets.push(0);
-        for (key, _, _) in &keyed {
-            masks.push(byte_mask(key.as_bytes()));
-            lowercased.extend_from_slice(key.as_bytes());
-            offsets.push(lowercased.len() as u32);
+        if grouped {
+            let mut previous = None;
+            for (i, (key, _, _)) in keyed.iter().enumerate() {
+                if previous == Some(key.as_str()) {
+                    continue;
+                }
+                previous = Some(key.as_str());
+                group_starts.push(i as u32);
+                masks.push(byte_mask(key.as_bytes()));
+                lowercased.extend_from_slice(key.as_bytes());
+                offsets.push(lowercased.len() as u32);
+            }
+            group_starts.push(keyed.len() as u32);
+        } else {
+            for (key, _, _) in &keyed {
+                masks.push(byte_mask(key.as_bytes()));
+                lowercased.extend_from_slice(key.as_bytes());
+                offsets.push(lowercased.len() as u32);
+            }
         }
         let entries = keyed
             .into_iter()
@@ -52,6 +96,7 @@ impl<T> NameIndex<T> {
             lowercased,
             offsets,
             masks,
+            group_starts,
             entries,
         }
     }
@@ -72,10 +117,18 @@ impl<T> NameIndex<T> {
         &self.lowercased[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 
+    fn group(&self, i: usize) -> std::ops::Range<usize> {
+        if self.group_starts.is_empty() {
+            i..i + 1
+        } else {
+            self.group_starts[i] as usize..self.group_starts[i + 1] as usize
+        }
+    }
+
     /// 名字恰好是 `name`（区分大小写）的全部条目，按索引里的顺序。不像 [`Self::search`] 那样截断。
     pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a SmolStr, &'a T)> + 'a {
         let lower = fold_symbol_name(name);
-        let (mut lo, mut hi) = (0, self.entries.len());
+        let (mut lo, mut hi) = (0, self.masks.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
             if self.key(mid) < lower.as_bytes() {
@@ -84,8 +137,16 @@ impl<T> NameIndex<T> {
                 hi = mid;
             }
         }
-        (lo..self.entries.len())
-            .take_while(move |&i| self.key(i) == lower.as_bytes())
+        let grouped = !self.group_starts.is_empty();
+        let range = if !grouped {
+            lo..self.entries.len()
+        } else if lo < self.masks.len() && self.key(lo) == lower.as_bytes() {
+            self.group(lo)
+        } else {
+            0..0
+        };
+        range
+            .take_while(move |&i| grouped || self.key(i) == lower.as_bytes())
             .map(|i| (&self.entries[i].0, &self.entries[i].1))
             .filter(move |(found, _)| found.as_str() == name)
     }
@@ -120,20 +181,52 @@ impl<T> NameIndex<T> {
         let mut res = Vec::new();
         let batch = limit.saturating_mul(4);
         for index in indexes {
-            for (i, &mask) in index.masks.iter().enumerate() {
-                if mask & required != required || !contains_in_order(index.key(i), &lower) {
-                    continue;
+            if index.group_starts.is_empty() {
+                // Keep the flat scan hot for indexes of mostly unique names.
+                for (i, &mask) in index.masks.iter().enumerate() {
+                    if mask & required != required || !contains_in_order(index.key(i), &lower) {
+                        continue;
+                    }
+                    let (name, item) = &index.entries[i];
+                    if !keep(item) {
+                        continue;
+                    }
+                    if let Some(score) = fuzzy_score(query, name) {
+                        res.push((score, name, base + i, item));
+                        if res.len() == batch {
+                            res.select_nth_unstable_by(limit, rank);
+                            res.truncate(limit);
+                        }
+                    }
                 }
-                let (name, item) = &index.entries[i];
-                if !keep(item) {
-                    continue;
-                }
-                if let Some(score) = fuzzy_score(query, name) {
-                    res.push((score, name, base + i, item));
-                    // 短前缀能命中几万个名字；定期丢掉不可能进入前 limit 的候选。
-                    if res.len() == batch {
-                        res.select_nth_unstable_by(limit, rank);
-                        res.truncate(limit);
+            } else {
+                for (group, &mask) in index.masks.iter().enumerate() {
+                    if mask & required != required || !contains_in_order(index.key(group), &lower) {
+                        continue;
+                    }
+                    // Matching is case-sensitive for uppercase query characters;
+                    // only reuse the score for the exact same spelling.
+                    let mut last = None;
+                    for i in index.group(group) {
+                        let (name, item) = &index.entries[i];
+                        if !keep(item) {
+                            continue;
+                        }
+                        let score = match last {
+                            Some((previous, score)) if previous == name => score,
+                            _ => {
+                                let score = fuzzy_score(query, name);
+                                last = Some((name, score));
+                                score
+                            }
+                        };
+                        if let Some(score) = score {
+                            res.push((score, name, base + i, item));
+                            if res.len() == batch {
+                                res.select_nth_unstable_by(limit, rank);
+                                res.truncate(limit);
+                            }
+                        }
                     }
                 }
             }
@@ -579,6 +672,7 @@ fn build_chunk(
     platform: hir::Platform,
     chunk: u32,
     symbols: fn(&dyn Db, SourceFile) -> FileSymbols,
+    group_names: bool,
     keep: impl Fn(&SymbolEntry) -> bool,
 ) -> SourceChunk {
     let mut items: Vec<(SmolStr, (SymbolEntry, SourceFile))> = Vec::new();
@@ -591,7 +685,11 @@ fn build_chunk(
         );
     }
     SourceChunk {
-        index: NameIndex::build(items),
+        index: if group_names {
+            NameIndex::build_grouped(items)
+        } else {
+            NameIndex::build(items)
+        },
     }
 }
 
@@ -602,7 +700,9 @@ fn symbol_chunk(
     platform: hir::Platform,
     chunk: u32,
 ) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, platform, chunk, file_symbols, |_| true))
+    Arc::new(build_chunk(db, platform, chunk, file_symbols, true, |_| {
+        true
+    }))
 }
 
 // 只有类的增删、改名、过时标记的变化会改变它：改方法签名、加方法都不会让它重建
@@ -613,9 +713,14 @@ fn type_chunk(
     platform: hir::Platform,
     chunk: u32,
 ) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, platform, chunk, file_symbols, |entry| {
-        matches!(entry.def, Definition::Class(_))
-    }))
+    Arc::new(build_chunk(
+        db,
+        platform,
+        chunk,
+        file_symbols,
+        false,
+        |entry| matches!(entry.def, Definition::Class(_)),
+    ))
 }
 
 // 只依赖各文件的静态成员名：方法体、非静态成员的改动不会让它重建
@@ -631,6 +736,7 @@ fn static_member_chunk(
         platform,
         chunk,
         file_static_members,
+        false,
         |_| true,
     ))
 }
@@ -1187,7 +1293,7 @@ mod tests {
             .collect();
         let chunks: Vec<_> = items
             .chunks(83)
-            .map(|chunk| NameIndex::build(chunk.to_vec()))
+            .map(|chunk| NameIndex::build_grouped(chunk.to_vec()))
             .collect();
         let keep = |id: &usize| id % 3 != 0;
         for query in [
@@ -1235,7 +1341,7 @@ mod tests {
             (SmolStr::new("Type050"), 256),
             (SmolStr::new("type050"), 257),
         ]);
-        let index = NameIndex::build(items.clone());
+        let index = NameIndex::build_grouped(items.clone());
         assert_eq!(
             index.exact("Type050").map(|(_, i)| *i).collect::<Vec<_>>(),
             [50, 256]
