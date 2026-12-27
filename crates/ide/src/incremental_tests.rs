@@ -1442,3 +1442,31 @@ public interface Right {}
         replace(&mut fx.db, file, from, to);
     }
 }
+
+/// 重新导入常常得到一样的工程结构和类路径：不能让推断过的结果全部作废。
+#[test]
+fn unchanged_reimport_keeps_every_result() {
+    let mut fx = fixture(MAIN);
+    warm(&fx);
+    let main = source(&fx, "/p/Main.java");
+    let ws = base_db::workspace(&fx.db);
+    let project = (**ws.project(&fx.db)).clone();
+    let class_paths = ws.class_paths(&fx.db).clone();
+    let mut host = AnalysisHost::new();
+    std::mem::swap(&mut host.db, &mut fx.db);
+    host.apply_change(Change {
+        project: Some(Arc::new(project.clone())),
+        class_paths: Some(class_paths),
+        ..Change::default()
+    });
+    let (_, executions) = diagnostics_of(&host.db, main);
+    assert_eq!(executions.0.values().sum::<usize>(), 0, "{executions:?}");
+
+    // 只给工程结构（重新挂上同一路径的源码包）：没有比较过文件，照旧重算
+    host.apply_change(Change {
+        project: Some(Arc::new(project)),
+        ..Change::default()
+    });
+    let (_, executions) = diagnostics_of(&host.db, main);
+    assert!(executions.0.values().sum::<usize>() > 0, "{executions:?}");
+}
