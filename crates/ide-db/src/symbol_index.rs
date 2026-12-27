@@ -1173,6 +1173,60 @@ mod tests {
     }
 
     #[test]
+    fn repeated_folded_names_keep_filtering_and_stable_ranks() {
+        let names = [
+            "getValue", "GetValue", "getvalue", "getValue", "get", "List", "list", "LIST", "List",
+            "ΑΣ", "ασ", "ας", "ΑΣ", "Map", "map", "getValue", "İ", "i", "水Σ",
+        ];
+        let items: Vec<_> = names
+            .into_iter()
+            .cycle()
+            .take(1000)
+            .enumerate()
+            .map(|(i, name)| (SmolStr::new(name), i))
+            .collect();
+        let chunks: Vec<_> = items
+            .chunks(83)
+            .map(|chunk| NameIndex::build(chunk.to_vec()))
+            .collect();
+        let keep = |id: &usize| id % 3 != 0;
+        for query in [
+            "g", "get", "Get", "GV", "list", "List", "l", "σ", "Σ", "ΑΣ", "i", "İ", "z",
+        ] {
+            let mut expected: Vec<_> = items
+                .iter()
+                .filter(|(_, id)| keep(id))
+                .filter_map(|(name, id)| fuzzy_score(query, name).map(|score| (score, name, id)))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            });
+            for limit in [0, 1, 3, 17, 128, 1000] {
+                assert_eq!(
+                    NameIndex::search_many(&chunks, query, limit, keep),
+                    expected[..limit.min(expected.len())],
+                    "query {query:?} limit {limit}"
+                );
+            }
+        }
+        for name in names.into_iter().chain(["missing", ""]) {
+            let actual: Vec<_> = chunks
+                .iter()
+                .flat_map(|index| index.exact(name))
+                .map(|(_, id)| *id)
+                .collect();
+            let expected: Vec<_> = items
+                .iter()
+                .filter(|(n, _)| n.as_str() == name)
+                .map(|(_, id)| *id)
+                .collect();
+            assert_eq!(actual, expected, "exact {name:?}");
+        }
+    }
+
+    #[test]
     fn name_index_exact_returns_every_same_named_entry() {
         let mut items: Vec<(SmolStr, i32)> = (0..100).map(|i| (SmolStr::new("List"), i)).collect();
         items.push((SmolStr::new("list"), 100));
