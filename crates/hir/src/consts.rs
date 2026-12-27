@@ -526,23 +526,38 @@ fn binary(op: SyntaxKind, lhs: Constant, rhs: Constant) -> Option<Constant> {
                 _ => return None,
             })
         }
-        Numeric::Float | Numeric::Double => {
-            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
-            let (a, b) = if kind == Numeric::Float {
-                (f64::from(a as f32), f64::from(b as f32))
-            } else {
-                (a, b)
+        Numeric::Float => {
+            // Java promotes integral operands directly to binary32. An
+            // intermediate f64 can erase which side of a midpoint a long
+            // occupies. Keep both the conversion and operation in f32.
+            let as_float = |value: &Constant| match value {
+                Constant::Float(v) => Some(*v),
+                other => other.as_i64().map(|v| v as f32),
             };
-            let wrap = |v: f64| match kind {
-                Numeric::Float => Constant::Float(v as f32),
-                _ => Constant::Double(v),
-            };
+            let (a, b) = (as_float(&lhs)?, as_float(&rhs)?);
             Some(match op {
-                PLUS => wrap(a + b),
-                MINUS => wrap(a - b),
-                STAR => wrap(a * b),
-                SLASH => wrap(a / b),
-                PERCENT => wrap(a % b),
+                PLUS => Constant::Float(a + b),
+                MINUS => Constant::Float(a - b),
+                STAR => Constant::Float(a * b),
+                SLASH => Constant::Float(a / b),
+                PERCENT => Constant::Float(a % b),
+                LT => Constant::Bool(a < b),
+                GT => Constant::Bool(a > b),
+                LT_EQ => Constant::Bool(a <= b),
+                GT_EQ => Constant::Bool(a >= b),
+                EQ_EQ => Constant::Bool(a == b),
+                NEQ => Constant::Bool(a != b),
+                _ => return None,
+            })
+        }
+        Numeric::Double => {
+            let (a, b) = (lhs.as_f64()?, rhs.as_f64()?);
+            Some(match op {
+                PLUS => Constant::Double(a + b),
+                MINUS => Constant::Double(a - b),
+                STAR => Constant::Double(a * b),
+                SLASH => Constant::Double(a / b),
+                PERCENT => Constant::Double(a % b),
                 LT => Constant::Bool(a < b),
                 GT => Constant::Bool(a > b),
                 LT_EQ => Constant::Bool(a <= b),
@@ -767,6 +782,92 @@ mod tests {
         );
         assert_eq!(parse_integer("2147483648", false), Some(1 << 31));
         assert_eq!(parse_integer("017", false), Some(15));
+    }
+
+    #[test]
+    fn long_float_binary_promotion_rounds_directly() {
+        // Real javac/JVM verified all 24 expected binary32 values.
+        let cases = [
+            (18014399583223809i64, 1518338049u32),
+            (18014401730707455i64, 1518338049u32),
+            (18014489777537025i64, 1518338091u32),
+            (18014491925020671i64, 1518338091u32),
+            (72057598332895233i64, 1535115265u32),
+            (72057606922829823i64, 1535115265u32),
+            (72057959110148097i64, 1535115307u32),
+            (72057967700082687i64, 1535115307u32),
+            (288230393331580929i64, 1551892481u32),
+            (288230427691319295i64, 1551892481u32),
+            (288231836440592385i64, 1551892523u32),
+            (288231870800330751i64, 1551892523u32),
+            (1152921573326323713i64, 1568669697u32),
+            (1152921710765277183i64, 1568669697u32),
+            (1152927345762369537i64, 1568669739u32),
+            (1152927483201323007i64, 1568669739u32),
+            (4611686293305294849i64, 1585446913u32),
+            (4611686843061108735i64, 1585446913u32),
+            (4611709383049478145i64, 1585446955u32),
+            (4611709932805292031i64, 1585446955u32),
+            (-18014399583223809i64, 3665821697u32),
+            (-18014401730707455i64, 3665821697u32),
+            (-18014489777537025i64, 3665821739u32),
+            (-18014491925020671i64, 3665821739u32),
+        ];
+        let mut failures = Vec::new();
+        for (integer, bits) in cases {
+            let left = Constant::Long(integer);
+            let right = Constant::Float(f32::from_bits(bits));
+            let equal = binary(SyntaxKind::EQ_EQ, left.clone(), right.clone());
+            let reverse_equal = binary(SyntaxKind::EQ_EQ, right.clone(), left.clone());
+            let delta = binary(SyntaxKind::MINUS, left, right);
+            if equal != Some(Constant::Bool(true))
+                || reverse_equal != Some(Constant::Bool(true))
+                || delta != Some(Constant::Float(0.0))
+            {
+                failures.push((integer, bits, equal, reverse_equal, delta));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches: {failures:?}",
+            failures.len()
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Int(16_777_217),
+                Constant::Float(16_777_216.0)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::EQ_EQ,
+                Constant::Long(16_777_217),
+                Constant::Double(16_777_216.0)
+            ),
+            Some(Constant::Bool(false))
+        );
+        assert_eq!(
+            binary(SyntaxKind::STAR, Constant::Float(1.5), Constant::Float(2.5)),
+            Some(Constant::Float(3.75))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::NEQ,
+                Constant::Float(f32::NAN),
+                Constant::Float(f32::NAN)
+            ),
+            Some(Constant::Bool(true))
+        );
+        assert_eq!(
+            binary(
+                SyntaxKind::SLASH,
+                Constant::Float(1.0),
+                Constant::Float(0.0)
+            ),
+            Some(Constant::Float(f32::INFINITY))
+        );
     }
 
     fn literal_int(text: &str) -> Option<Constant> {
