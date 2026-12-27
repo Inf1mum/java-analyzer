@@ -44,6 +44,17 @@ pub enum ConstValue {
     Float(u32),
     Double(u64),
     Str(String),
+    /// A Java string containing unpaired UTF-16 surrogate code units.
+    StrUtf16(Vec<u16>),
+}
+
+impl ConstValue {
+    pub(crate) fn string_from_utf16(units: &[u16]) -> Self {
+        match String::from_utf16(units) {
+            Ok(text) => Self::Str(text),
+            Err(_) => Self::StrUtf16(units.to_vec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -298,7 +309,15 @@ impl<'a> ConstPool<'a> {
             Const::Long(v) => ConstValue::Long(v),
             Const::Float(v) => ConstValue::Float(v),
             Const::Double(v) => ConstValue::Double(v),
-            Const::Str(s) => ConstValue::Str(self.utf8(s)?),
+            Const::Str(s) => match self.get(s)? {
+                Const::Utf8(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => ConstValue::Str(text.to_owned()),
+                    Err(_) => ConstValue::string_from_utf16(
+                        &crate::code::decode_modified_utf8_units(bytes),
+                    ),
+                },
+                _ => return Err(ClassFileError("此处应为 Utf8 常量")),
+            },
             _ => return Err(ClassFileError("ConstantValue 指向了不支持的常量")),
         })
     }
@@ -1158,6 +1177,27 @@ mod tests {
         assert_eq!(class.annotations.len(), 2);
         // 没有 `@Target` 的类
         assert_eq!(parse_class(&tiny_class()).unwrap().annotation_targets, None);
+    }
+
+    #[test]
+    fn string_constants_distinguish_lone_surrogates_from_replacement_characters() {
+        let pool = ConstPool {
+            entries: vec![
+                Const::Unused,
+                Const::Utf8(&[0xed, 0xa0, 0x80]),
+                Const::Str(1),
+                Const::Utf8(&[0xed, 0xa0, 0x81]),
+                Const::Str(3),
+                Const::Utf8(&[0xef, 0xbf, 0xbd]),
+                Const::Str(5),
+                Const::Utf8(&[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]),
+                Const::Str(7),
+            ],
+        };
+        let high = pool.const_value(2).unwrap();
+        assert_ne!(high, pool.const_value(4).unwrap());
+        assert_ne!(high, pool.const_value(6).unwrap());
+        assert_eq!(pool.const_value(8).unwrap(), ConstValue::Str("😀".into()));
     }
 
     #[test]
