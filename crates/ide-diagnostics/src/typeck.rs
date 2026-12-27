@@ -1312,6 +1312,39 @@ fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option
         .or_else(|| sema.enclosing_class(file, node))
 }
 
+/// Whether the node sits inside the body of an anonymous class the lowering did not
+/// register: a creation written with a diamond or through a qualifier. Such a class has
+/// no superclass in the model (the diamond's arguments need inference), so a `protected`
+/// decision that hinges on the anonymous class being a subclass cannot be concluded.
+fn inside_unregistered_anonymous_body(node: &SyntaxNode) -> bool {
+    let mut current = node.clone();
+    loop {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        let is_class_body = current.kind() == SyntaxKind::CLASS_BODY;
+        current = parent;
+        if !is_class_body {
+            continue;
+        }
+        let Some(new) = ast::NewExpr::cast(current.clone()) else {
+            continue;
+        };
+        let unregistered = new.qualifier().is_some()
+            || new.ty().is_some_and(|ty| match ty {
+                ast::Type::ClassType(class) => class
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::TypeArgList::cast)
+                    .any(|list| list.args().next().is_none()),
+                _ => false,
+            });
+        if unregistered {
+            return true;
+        }
+    }
+}
+
 /// 访问处由内到外的各层类：`from`（最内层），局部类和匿名类，具名类及其外层类。
 fn enclosing_classes(
     db: &dyn Db,
@@ -1512,6 +1545,19 @@ fn member_access(
                         .and_then(|receiver| receiver.as_class()),
                 )
                 .any(|class| !hierarchy_is_resolved(db, class))
+        {
+            continue;
+        }
+        // 菱形或带限定符的匿名类没有登记成类，它的父类未知：匿名类是不是声明类的子类决定
+        // 隐式 this / super 对 protected 成员的访问，javac 恰好在是子类时接受 —— 得不出结论
+        // 就不报。写出了接收者的访问由 JLS 6.6.2.1 的接收者规则决定，维持原判。
+        let implicit_this_or_super = receiver
+            .as_ref()
+            .map(|expr| expr.syntax().kind() == SyntaxKind::SUPER_EXPR)
+            .unwrap_or(true);
+        if flags.visibility() == Visibility::Protected
+            && implicit_this_or_super
+            && inside_unregistered_anonymous_body(&access)
         {
             continue;
         }
@@ -6936,6 +6982,13 @@ fn type_access(
     // protected 的判断依赖继承链；链没解析全时不报
     if visibility == Visibility::Protected
         && (!hierarchy_is_resolved(db, declaring) || !hierarchy_is_resolved(db, from))
+    {
+        return;
+    }
+    // 和成员访问一样：菱形或带限定符的匿名类没有登记成类，父类未知，它是不是声明类的
+    // 子类得不出结论，javac 恰好在是子类时接受这类引用 —— 不报。类型名不受接收者规则
+    // 约束，这里没有写不写出接收者之分。
+    if visibility == Visibility::Protected && inside_unregistered_anonymous_body(class_ty.syntax())
     {
         return;
     }
