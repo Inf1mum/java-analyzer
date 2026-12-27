@@ -14,8 +14,9 @@ pub use crate::{
     body_tree::{body_member, body_tree, BodyTree},
     constness::never_in_constant,
     infer::{
-        body_syntax, infer, infer_annotation_value, BodyId, CallInfo, InferDiagnostic,
-        InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind, Resolution,
+        body_syntax, can_complete_normally, infer, infer_annotation_value, BodyId, CallInfo,
+        InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind,
+        Resolution,
     },
     lombok::{lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static},
     lower::{

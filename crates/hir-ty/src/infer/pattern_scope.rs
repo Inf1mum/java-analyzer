@@ -248,6 +248,11 @@ fn rest_after(stmt: &SyntaxNode) -> TextRange {
     }
 }
 
+/// 语句能否正常结束，见 [`Completion::of`]。
+pub fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
+    Completion::default().of(stmt)
+}
+
 /// Which statements can complete normally (JLS 14.22), each decided once: whether a loop can depends on
 /// the `finally` blocks in it, and those contain loops again.
 #[derive(Default)]
