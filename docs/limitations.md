@@ -86,8 +86,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   because the client moves the file regardless. A new file name must be a valid Java identifier
   and must not collide with a type or file; a public type or a type with external references must
   keep its own file name. The dialog reports uses it cannot rewrite as warnings.
-  - Moving a type into another class writes its references fully qualified, leaves an unused
-    import and the emptied source file (no `DeleteFile`).
+  - Moving a type into another class may leave unused imports. An emptied source file is deleted
+    only for a saved, versioned, sole top-level type with no remaining comments or meaningful content,
+    when the client supports versioned edits, DeleteFile and stop-on-failure semantics. Otherwise the
+    ordinary text move retains the source file.
   - Checked package moves refuse resolved old-package accesses that would lose package-private
     or protected access, including incoming references. Protected members remain usable through
     valid subclass receivers, static access and permitted superclass/anonymous construction;
