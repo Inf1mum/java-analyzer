@@ -2793,6 +2793,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
 
 /// 要看整个文件的检查项：字段在各个体里的用法、配置文件里的属性。`view` 是整个文件。
 fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    timing::timed("unchecked::varargs_declaration_diagnostics", || {
+        unchecked::varargs_declaration_diagnostics(view, out)
+    });
     timing::timed("final_fields::uninitialized_final_fields", || {
         final_fields::uninitialized_final_fields(view, out)
     });
@@ -14099,6 +14102,63 @@ public @interface SafeVarargs {}
         assert_eq!(invalid.len(), 4, "{invalid:?}");
     }
 
+    #[test]
+    fn unchecked_varargs_declarations() {
+        let diagnostics = check(
+            r#"
+import java.util.List;
+class Main<T> {
+    void m(List<String>... parameterized) {}
+    void n(T[]... array) {}
+    <U extends Number> Main(U... ctor) {}
+    void primitive(int... clean1) {}
+    void wildcard(List<?>... clean2) {}
+    @SafeVarargs private void safe(List<String>... clean3) {}
+    @SuppressWarnings("unchecked") void suppressed(T... clean4) {}
+    void parameter(@SuppressWarnings("unchecked") T... parameterAnnotation) {}
+    static <U> @SafeVarargs void safeLate(U... clean5) {}
+    static <U> @SuppressWarnings("unchecked") void suppressLate(U... clean6) {}
+    static final String KEY = "unchecked";
+    @SuppressWarnings(KEY) void uncertain(T... clean7) {}
+    @SuppressWarnings("varargs") void other(T... wrongKey) {}
+    class Inner {}
+    void outer(Main<String>.Inner... outerArgument) {}
+    void unboundedOuter(Main<?>.Inner... clean8) {}
+    void implicitOuter(Inner... enclosingArgument) {}
+    void unresolved(Missing... uncertainType) {}
+    record R<U>(U... header) {}
+}
+interface Generic {
+    <U> void m(U... abstractParam);
+}
+class Shadow {
+    @interface SafeVarargs {}
+    @SafeVarargs
+    static <U> void f(U... shadowed) {}
+}
+"#,
+        );
+        let warnings: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, span)| span)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "parameterized",
+                "array",
+                "ctor",
+                "parameterAnnotation",
+                "wrongKey",
+                "outerArgument",
+                "enclosingArgument",
+                "abstractParam",
+                "shadowed",
+            ]
+        );
+    }
+
     /// #640：`@SafeVarargs` 只能用在变长参数的方法 / 构造器上，实例方法还要 final 或 private。
     #[test]
     fn safe_varargs_declarations() {
@@ -15885,7 +15945,7 @@ class Main {
 }
 "#,
         ));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "items".into())]);
     }
 
     /// The upper bound the argument gives still has to be met: a target type outside it is
@@ -15920,6 +15980,7 @@ class Main2 {
         assert_eq!(
             reported,
             [
+                (DiagnosticCode::Unchecked, "items"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (
@@ -16790,7 +16851,7 @@ class Constrained {
 }
 "#,
         );
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "ks".into())]);
     }
 
     /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界。
@@ -24758,7 +24819,7 @@ class Main {
 }
 "#,
         ));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "a".into())]);
     }
 
     /// #580：目标类型要求的类型实参和构造器实参冲突时仍要报告，不能靠目标类型把错误吞掉。
