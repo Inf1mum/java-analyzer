@@ -24231,6 +24231,101 @@ class Main {
             "{diags:?}"
         );
     }
+    /// A protected member accessed from inside an anonymous class body written with a
+    /// diamond is accepted by javac exactly when the anonymous class subclasses the
+    /// member's declaring class (JLS 6.6.2, the implicit-this and super forms): the
+    /// diamond's type arguments need inference, so the lowering does not register such a
+    /// class and its superclass is unknown — the report cannot be concluded. Real shapes
+    /// from kafka-clients: `ConsumerRecords` and `AbstractRecords` return `new
+    /// AbstractIterator<>() { ... return allDone(); }` across packages. A written-out
+    /// receiver (`other.allDone()`) pins the receiver rule and keeps its report, as does a
+    /// package-private member (the package comparison does not need the superclass), and
+    /// an anonymous class with written type arguments is registered and keeps working.
+    #[test]
+    fn protected_access_inside_an_unregistered_anonymous_class_is_not_reported() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+
+import base.Base;
+
+class Main {
+    java.util.Iterator<String> ok1() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                return allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> ok2() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                return super.allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> ok3() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                Class<base.Base.Sub> c = base.Base.Sub.class;
+                return c.getSimpleName();
+            }
+        };
+    }
+    java.util.Iterator<String> ok4() {
+        return new Base<String>() {
+            @Override
+            protected String makeNext() {
+                return allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> bad1() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                Base other = null;
+                return other.allDone();
+            }
+        };
+    }
+    java.util.Iterator<String> bad2() {
+        return new Base<>() {
+            @Override
+            protected String makeNext() {
+                helper();
+                return null;
+            }
+        };
+    }
+}
+
+//- /base/Base.java
+package base;
+
+import java.util.Iterator;
+
+public abstract class Base<T> implements Iterator<T> {
+    public T next() { return makeNext(); }
+    protected abstract T makeNext();
+    protected T allDone() { return null; }
+    void helper() { }
+    protected static class Sub { }
+    public boolean hasNext() { return true; }
+}
+"#,
+        );
+        let inaccessible: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .collect();
+        assert_eq!(inaccessible.len(), 1, "{diags:?}");
+        assert!(inaccessible[0].1.contains("allDone"), "{diags:?}");
+    }
     /// A constructor reference pins the enclosing call's own inference variables from
     /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes
     /// `X = String` (the `Blank(String)` constructor is the only candidate the function
