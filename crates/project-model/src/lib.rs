@@ -1511,9 +1511,20 @@ fn link_modules_by_coordinates(
         for dependency in &mut module.dependencies {
             if let DependencyTarget::Library(lib) = dependency.target {
                 let module_id = base_db::ModuleId(i as u32);
-                let target = library_modules
-                    .get(lib.0 as usize)
-                    .and_then(|targets| targets.iter().find(|t| in_same_window(module_id, **t)));
+                let target = library_modules.get(lib.0 as usize).and_then(|targets| {
+                    let candidates = || targets.iter().filter(|t| in_same_window(module_id, **t));
+                    let wanted = &library_versions[lib.0 as usize];
+                    // A known exact (including normalized SNAPSHOT) version wins before
+                    // the existing coordinate-only source overlay. Keep its fallback
+                    // and tie-breaking unchanged when no exact version is available.
+                    wanted
+                        .as_ref()
+                        .and_then(|wanted| {
+                            candidates()
+                                .find(|t| module_versions[t.0 as usize].as_ref() == Some(wanted))
+                        })
+                        .or_else(|| candidates().next())
+                });
                 if let Some(target) = target {
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
@@ -2729,6 +2740,85 @@ mod tests {
             graph.modules[1].dependencies[1].target,
             DependencyTarget::Library(LibraryId(1))
         );
+
+        // A matching checkout must win over an earlier different/unknown version.
+        graph.modules[1].dependencies[0].target = DependencyTarget::Library(LibraryId(0));
+        graph.modules.push(module("/lib-exact", Vec::new()));
+        graph.modules.push(module("/lib-unknown", Vec::new()));
+        let mut coordinates = coordinates;
+        coordinates.insert(0, (base_db::ModuleId(3), "com.acme".into(), "lib".into()));
+        coordinates.push((base_db::ModuleId(2), "com.acme".into(), "lib".into()));
+        let versions = [
+            (PathBuf::from("/lib"), "1.1-SNAPSHOT".into()),
+            (PathBuf::from("/lib-exact"), "1.0-20240101.120000-3".into()),
+        ]
+        .into_iter()
+        .collect();
+        for order in [false, true] {
+            let mut coordinates = coordinates.clone();
+            if order {
+                coordinates.reverse();
+            }
+            for tests in [false, true] {
+                let mut graph = graph.clone();
+                if tests {
+                    graph.libraries[0].jar = PathBuf::from("/m2/lib-1.0-SNAPSHOT-tests.jar");
+                    graph.modules[1].dependencies[0].scope = Scope::Test;
+                }
+                let windows = vec![vec![0]; 4];
+                link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
+                let expected = if tests {
+                    DependencyTarget::ModuleTests(base_db::ModuleId(2))
+                } else {
+                    DependencyTarget::Module(base_db::ModuleId(2))
+                };
+                assert_eq!(graph.modules[1].dependencies[0].target, expected);
+                assert_eq!(
+                    graph.modules[1].dependencies[0].scope,
+                    if tests { Scope::Test } else { Scope::Compile }
+                );
+                assert!(graph.modules[1].replaced_jars.is_empty());
+            }
+        }
+        // An exact checkout outside this window cannot affect legacy fallback.
+        let mut outside = graph.clone();
+        let windows = vec![vec![0], vec![0], vec![1], vec![1]];
+        link_modules_by_coordinates(&mut outside, &coordinates, &[], &versions, &windows);
+        assert_eq!(
+            outside.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(0))
+        );
+        assert_eq!(
+            outside.modules[1].replaced_jars,
+            [dep(DependencyTarget::Library(LibraryId(0)))]
+        );
+        // Both unknown and same-version ties still follow original coordinate order.
+        let mut unknown = graph.clone();
+        let windows = vec![vec![0]; 4];
+        link_modules_by_coordinates(
+            &mut unknown,
+            &coordinates,
+            &[],
+            &FxHashMap::default(),
+            &windows,
+        );
+        assert_eq!(
+            unknown.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(3))
+        );
+        let equal = [
+            (PathBuf::from("/lib"), "1.0-SNAPSHOT".into()),
+            (PathBuf::from("/lib-exact"), "1.0-SNAPSHOT".into()),
+        ]
+        .into_iter()
+        .collect();
+        graph.libraries[0].name = "com.acme:lib:1.0-20240202.235959-7".into();
+        link_modules_by_coordinates(&mut graph, &coordinates, &[], &equal, &windows);
+        assert_eq!(
+            graph.modules[1].dependencies[0].target,
+            DependencyTarget::Module(base_db::ModuleId(0))
+        );
+        assert!(graph.modules[1].replaced_jars.is_empty());
     }
 
     fn module_deps(graph: &ProjectGraph, name: &str) -> Vec<String> {
