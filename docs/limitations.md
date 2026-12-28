@@ -127,15 +127,15 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   constructors, method references to the method, and a parameter name that hides or is hidden by
   a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
   generated ones.
-- **Package-mismatch quick fixes** for an existing package declaration use the checked Move
-  refactoring's import and reference rewrites, with the same restrictions. The declaration change
-  is not offered when the destination type name conflicts, an exported/opened package in a named
-  module would lose its last known class, or a named module would gain an unnamed-package class. With
-  `--shared`, only files of the requesting window are changed. The separate add-package assist for
-  files without a package declaration does not update references. The file-move action keeps the
-  package (and its references) unchanged;
-  it is offered only when the client supports `RenameFile` resource operations and the target
-  directory has no file of the same name.
+- **Package-mismatch quick fixes** for an existing package declaration, and the add-package assist
+  for a file without one, use the checked Move refactoring's import and reference rewrites, with the
+  same restrictions. Changing the declaration is not offered when the destination type name
+  conflicts, an exported/opened package in a named module would lose its last known class, a named
+  module would gain an unnamed-package class. Adding one is not offered for compact source files,
+  known dependencies on types left in the unnamed package or a conflicting destination type. With
+  `--shared`, only files of the requesting window are changed. The file-move action keeps the package (and its references) unchanged; it is offered only when the
+  client supports `RenameFile` resource operations and the target directory has no file of the same
+  name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
   reported); by default profiles are unknown and all candidates remain visible. An explicit
   `[spring] active_profiles = ["dev", "metrics"]` in the imported application's

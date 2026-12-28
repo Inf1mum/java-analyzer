@@ -7,7 +7,7 @@ use ide_db::TextEdit;
 use ide_diagnostics::DiagnosticCode;
 use syntax::{
     ast::{self, AstNode},
-    TextSize,
+    SyntaxKind, TextRange, TextSize,
 };
 
 use super::{Assist, AssistCtx, AssistKind};
@@ -339,7 +339,7 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     let Some(cu) = ast::CompilationUnit::cast(ctx.root.clone()) else {
         return;
     };
-    if cu.package().is_some() || cu.module().is_some() {
+    if cu.package().is_some() || cu.module().is_some() || hir::is_compact_source(&cu) {
         return;
     }
     let Some((_, relative)) = base_db::source_root_package_dir(ctx.db, ctx.file) else {
@@ -349,29 +349,118 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     if package.is_empty() || !valid_package(&package) {
         return;
     }
-    // 只在文件头部提供：包声明要写在第一个声明之前（许可证注释之后）
-    let offset = cu
-        .syntax()
-        .children_with_tokens()
-        .find(|element| !element.kind().is_trivia())
-        .map_or_else(
-            // 只有空白和注释：放在文件开头，在 BOM 之后
-            || match cu.syntax().text().char_at(0.into()) {
-                Some(bom @ '\u{feff}') => TextSize::of(bom),
-                _ => TextSize::from(0),
-            },
-            |element| element.text_range().start(),
-        );
+    // Insert before the first declaration (or its attached documentation), after
+    // ordinary license comments and a BOM. A class node's range can include
+    // those leading trivia, so its raw start offset is not sufficient here.
+    let offset = package_insert_offset(&cu);
     if ctx.range.start() > offset {
         return;
     }
-    out.push(ctx.assist(
-        "add_package",
-        base_db::tr!(
-            "添加包声明 `{package}`",
-            "Add package declaration `{package}`"
-        ),
-        AssistKind::QuickFix,
-        vec![TextEdit::insert(offset, format!("package {package};\n\n"))],
-    ));
+    let label = base_db::tr!(
+        "添加包声明 `{package}`",
+        "Add package declaration `{package}`"
+    );
+    let declaration = format!("package {package};\n\n");
+    if cu.type_decls().next().is_none() {
+        // Empty files have no Java types or clients to update.
+        out.push(ctx.assist(
+            "add_package",
+            label,
+            AssistKind::QuickFix,
+            vec![TextEdit::insert(offset, declaration)],
+        ));
+        return;
+    }
+    if let Some(change) = checked_add_package(ctx, &cu, &package, offset, &declaration) {
+        out.push(Assist {
+            id: "add_package",
+            label,
+            kind: AssistKind::QuickFix,
+            change,
+        });
+    }
+}
+
+fn package_insert_offset(cu: &ast::CompilationUnit) -> TextSize {
+    let mut doc = None;
+    let mut markdown = false;
+    for token in cu
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|it| it.into_token())
+    {
+        match token.kind() {
+            SyntaxKind::DOC_COMMENT => {
+                doc = Some(token.text_range().start());
+                markdown = false;
+            }
+            SyntaxKind::LINE_COMMENT
+                if token
+                    .text()
+                    .strip_prefix("///")
+                    .is_some_and(|rest| !rest.starts_with('/')) =>
+            {
+                if !markdown {
+                    doc = Some(token.text_range().start());
+                }
+                markdown = true;
+            }
+            SyntaxKind::WHITESPACE => {
+                markdown &= token.text().matches('\n').count() < 2;
+            }
+            kind if kind.is_trivia() => markdown = false,
+            _ => return doc.unwrap_or(token.text_range().start()),
+        }
+    }
+    // Keep the empty/comment-only file behavior, including its leading BOM.
+    match cu.syntax().text().char_at(0.into()) {
+        Some(bom @ '\u{feff}') => TextSize::of(bom),
+        _ => TextSize::from(0),
+    }
+}
+
+/// Adding a package is a change of type identity, not just a text insertion.
+/// Use checked Move to update known clients but preserve this assist's insertion
+/// point after the source header/BOM.
+fn checked_add_package(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    package: &str,
+    offset: TextSize,
+    declaration: &str,
+) -> Option<SourceChange> {
+    let prefix = package.replace('.', "/");
+    if cu.type_decls().filter_map(|decl| decl.name()).any(|name| {
+        let binary = format!("{prefix}/{}", name.text());
+        hir::lookup_class_from(ctx.db, Some(ctx.file), &binary).is_some()
+    }) {
+        return None;
+    }
+    // Public types in the unnamed package are not accessible from a named
+    // package either. Reject known dependencies on types left behind, even
+    // when those types and their referenced members are public.
+    for name in cu.syntax().descendants().filter_map(ast::NameRef::cast) {
+        let owner = match ctx.sema.classify_name_ref(ctx.file, &name) {
+            Some(hir::Definition::Class(class)) => class,
+            Some(hir::Definition::Field(field)) => field.class,
+            Some(hir::Definition::Method(method)) => method.class,
+            _ => continue,
+        };
+        if hir::class_data(ctx.db, owner).is_some_and(|data| data.package().is_empty())
+            && hir::class_decl_file(ctx.db, owner) != Some(ctx.file)
+        {
+            return None;
+        }
+    }
+    let mut change = move_to_package_checked(ctx.db, ctx.window, ctx.file_id, package).ok()?;
+    let (_, edits) = change
+        .edits
+        .iter_mut()
+        .find(|(file, _)| *file == ctx.file_id)?;
+    let insert = edits.iter_mut().find(|edit| {
+        edit.range == TextRange::empty(TextSize::from(0)) && edit.new_text == declaration
+    })?;
+    insert.range = TextRange::empty(offset);
+    edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+    Some(change)
 }
