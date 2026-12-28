@@ -10,6 +10,8 @@
 //! 没有实现的部分（遇到时依赖会缺失，由调用方决定是否回退到 `mvn` 命令行）：
 //! 版本区间的完整语义、`settings.xml` 自己定义的 profile、改变源码目录的插件。
 
+mod range_graph;
+
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -3275,6 +3277,21 @@ impl Resolver<'_> {
         }
     }
 
+    /// The streaming resolver can usually keep the nearest concrete version.
+    /// Retain a hard requirement just long enough to detect when a later edge
+    /// disproves that choice; then re-collect rather than patching its result.
+    fn pending_version(
+        &self,
+        group: &str,
+        artifact: &str,
+        spec: String,
+        suffix: &str,
+    ) -> (String, Option<String>) {
+        let version = self.resolve_version(group, artifact, &spec, suffix);
+        let hard = spec.trim_start().starts_with(['[', '(']).then_some(spec);
+        (version, hard)
+    }
+
     /// 把 `coord` 的传递依赖按 `pending` 的 scope 和排除项放进队列。
     fn enqueue_transitives(
         &mut self,
@@ -3335,10 +3352,15 @@ impl Resolver<'_> {
                 .map(|v| {
                     let v = interpolate(&v, &dep_pom.properties);
                     let suffix = artifact_suffix(transitive);
-                    self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
+                    self.pending_version(&transitive.group, &transitive.artifact, v, &suffix)
                 })
-                .or_else(|| self.reactor_pom(&t_coord, "").map(|_| String::new()));
-            let Some(version) = version else { continue };
+                .or_else(|| {
+                    self.reactor_pom(&t_coord, "")
+                        .map(|_| (String::new(), None))
+                });
+            let Some((version, hard_requirement)) = version else {
+                continue;
+            };
 
             let mut exclusions = (*pending.exclusions).clone();
             exclusions.extend(transitive.exclusions.iter().cloned());
@@ -3361,6 +3383,7 @@ impl Resolver<'_> {
             queue.push_back(Pending {
                 dep: transitive.clone(),
                 version,
+                hard_requirement,
                 scope,
                 exclusions: Arc::new(exclusions),
                 direct: false,
@@ -3376,21 +3399,30 @@ impl Resolver<'_> {
         let mut result: Vec<ResolvedDep> = Vec::new();
         let mut seen: FxHashMap<_, Seen> = FxHashMap::default();
         let mut queue: VecDeque<Pending> = VecDeque::new();
+        let mut hard_conflict = false;
+        let missing_before = self.missing_hits;
+        // Jar/POM coordinate facts from the streaming result are committed only
+        // after deciding whether that graph is valid. A successful graph plan
+        // replaces them with the facts for its selected occurrences.
+        let mut repository_modules = FxHashSet::default();
 
         for (position, dep) in root.deps.iter().enumerate() {
             let key = dep.managed_key();
             let managed = root.managed.get(&key);
-            let Some(version) = dep
+            let Some((version, hard_requirement)) = dep
                 .version
                 .clone()
                 .or_else(|| managed.and_then(|m| m.version.clone()))
                 .map(|v| {
                     let v = interpolate(&v, &root.properties);
                     let suffix = artifact_suffix(dep);
-                    self.resolve_version(&dep.group, &dep.artifact, &v, &suffix)
+                    self.pending_version(&dep.group, &dep.artifact, v, &suffix)
                 })
                 // reactor 里的模块用不上版本号：管理它版本的 BOM 没算全时也照样依赖这个模块
-                .or_else(|| self.reactor_pom(&dep.coord(), "").map(|_| String::new()))
+                .or_else(|| {
+                    self.reactor_pom(&dep.coord(), "")
+                        .map(|_| (String::new(), None))
+                })
             else {
                 self.messages.push(base_db::tr!(
                     "{}:{} 没有版本号（{}）",
@@ -3419,6 +3451,7 @@ impl Resolver<'_> {
             queue.push_back(Pending {
                 dep: dep.clone(),
                 version,
+                hard_requirement,
                 scope,
                 exclusions: Arc::new(exclusions),
                 direct: true,
@@ -3457,6 +3490,16 @@ impl Resolver<'_> {
             // 变宽时它的传递依赖也要按新的 scope 再走一遍，和 Maven 一样沿用胜出那条路径上的
             // 排除项：变宽的那条路径排除掉的依赖照样跟着变宽
             if let Some(seen) = seen.get_mut(&key) {
+                if pending
+                    .hard_requirement
+                    .as_deref()
+                    .and_then(parse_range)
+                    .is_some_and(|ranges| {
+                        !ranges.iter().any(|range| in_range(&seen.version, range))
+                    })
+                {
+                    hard_conflict = true;
+                }
                 if seen.direct || maven_scope_rank(pending.scope) <= maven_scope_rank(seen.scope) {
                     continue;
                 }
@@ -3520,8 +3563,7 @@ impl Resolver<'_> {
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
                 if file.probe_file() {
-                    self.repository_modules
-                        .extend([pending.dep.coord(), coord.clone()]);
+                    repository_modules.extend([pending.dep.coord(), coord.clone()]);
                     if suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
@@ -3562,8 +3604,7 @@ impl Resolver<'_> {
                     classifier: None,
                 });
             } else {
-                self.repository_modules
-                    .extend([pending.dep.coord(), coord.clone()]);
+                repository_modules.extend([pending.dep.coord(), coord.clone()]);
             }
 
             seen.insert(
@@ -3580,6 +3621,43 @@ impl Resolver<'_> {
             self.enqueue_transitives(root, &coord, &version, &pending, &mut queue);
         }
 
+        // Do not replay speculative constraints into the old queue: the
+        // chosen version can have an entirely different dependency tree. The
+        // graph collector has isolated state and either produces a complete
+        // ordered result or leaves this streaming result intact. Missing
+        // descriptor/artifact side effects from an incomplete streaming walk
+        // are not eligible for replacement.
+        if hard_conflict && self.missing_hits == missing_before && !root.incomplete && !root.invalid
+        {
+            match range_graph::collect_and_select(self, root) {
+                Ok(plan) => {
+                    self.repository_modules.extend(plan.repository_modules);
+                    return plan.dependencies;
+                }
+                Err(range_graph::GraphError::Selection(range_graph::SelectError::Conflict {
+                    key,
+                    requirements,
+                })) => {
+                    self.messages.push(base_db::tr!(
+                            "Maven 依赖 {}:{} 没有满足全部版本区间（{}）的本地版本；使用近似类路径",
+                            "No local version of Maven dependency {}:{} satisfies all version ranges ({}); using an approximate classpath",
+                            key.coord.group, key.coord.artifact, requirements.join(", ")
+                        ));
+                }
+                Err(error) => {
+                    tracing::info!(
+                        "Cannot fully mediate Maven hard ranges for {}: {error:?}",
+                        root.artifact
+                    );
+                    self.messages.push(base_db::tr!(
+                        "不能完整仲裁 {} 的 Maven 版本区间；使用近似类路径",
+                        "Could not fully mediate Maven hard version ranges for {}; using an approximate classpath",
+                        root.artifact
+                    ));
+                }
+            }
+        }
+        self.repository_modules.extend(repository_modules);
         let mut tree_paths = vec![Vec::new(); result.len()];
         for seen in seen.into_values() {
             if let Some(index) = seen.index {
@@ -3628,6 +3706,8 @@ fn artifact_suffix(dep: &RawDep) -> String {
 struct Pending {
     dep: RawDep,
     version: String,
+    /// Original interpolated hard version specification, if any.
+    hard_requirement: Option<String>,
     scope: Scope,
     exclusions: Arc<Vec<Coord>>,
     /// 模块自己声明的依赖（不是传递来的）
@@ -5645,6 +5725,8 @@ mod tests {
     fn files_are_only_read_through_inputs() {
         let sources = [
             include_str!("maven.rs"),
+            include_str!("maven/range_graph.rs"),
+            include_str!("maven/range_graph.rs"),
             include_str!("eclipse.rs"),
             include_str!("xml.rs"),
         ];
@@ -12016,6 +12098,623 @@ The following files have been resolved:\n\
         // 硬性的单个版本和软性版本都不看仓库里有没有更高的
         assert_eq!(libs("[1.0]"), ["g:lib:1.0"]);
         assert_eq!(libs("1.0"), ["g:lib:1.0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Local Maven 3.9.9 / Resolver 1.9.22 hard-range oracle. A hard constraint
+    /// can replace a nearer soft version, move the winning dependency path,
+    /// and choose a lower candidate that satisfies every active hard range.
+    /// The whole selected graph (jar, classifier, scope and DFS order) is checked.
+    #[test]
+    fn hard_version_range_arbitration_matches_maven_graph() {
+        hard_range_arbitration_matrix(false);
+    }
+
+    #[test]
+    fn hard_range_collector_matches_maven_graph() {
+        hard_range_arbitration_matrix(true);
+    }
+
+    fn hard_range_arbitration_matrix(use_graph: bool) {
+        let dir = temp_dir(if use_graph {
+            "hard-range-collector"
+        } else {
+            "hard-range-arbitration"
+        });
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2", "1.3", "2.0"] {
+            install_version(&repo, "leaf", version, "");
+            install_version(&repo, "other", version, "");
+            install_version(&repo, "lib", version, &format!("<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>{version}</version></dependency></dependencies>"));
+            write(
+                &repo.join(format!("g/lib/{version}/lib-{version}-tests.jar")),
+                "",
+            );
+        }
+        install_version(
+            &repo,
+            "chain",
+            "1.0",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>other</artifactId><version>[1.0,1.1]</version></dependency><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.0</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "1.1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.1</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "1.2",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.2</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "1.3",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>other</artifactId><version>[1.2,2.0)</version></dependency><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.3</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "2.0",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>2.0</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain_range",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>chain</artifactId><version>[1.1,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "choice",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "choice",
+            "2",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "choice_wrapper",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>choice</artifactId><version>2</version></dependency></dependencies>"#,
+        );
+        install_version(&repo, "marker", "1", r#""#);
+        install_version(
+            &repo,
+            "range_child_runtime",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><scope>runtime</scope></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_child_test",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><scope>test</scope></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_disjoint",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0,1.1]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_exact",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.2]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_excluded_leaf",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><exclusions><exclusion><groupId>g</groupId><artifactId>leaf</artifactId></exclusion></exclusions></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_hi",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_low",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0,1.2]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_mid",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,1.3]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_optional",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><optional>true</optional></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_soft",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.1</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_top",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.2,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_union",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0,1.2],[2.0,2.0]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "test_range",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><classifier>tests</classifier></dependency></dependencies>"#,
+        );
+        type OracleCase = (&'static str, &'static str, &'static [(&'static str, Scope)]);
+        let cases: &[OracleCase] = &[
+            (
+                "direct_soft_range",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_soft_range_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_soft_satisfies",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.2</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_soft_satisfies_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.2</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "intersect_low_high",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_low</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_low/1/range_low-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "intersect_high_low",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_low</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_low/1/range_low-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "union_intersection_nonmax",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_union</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_mid</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_union/1/range_union-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_mid/1/range_mid-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "union_intersection_nonmax_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_mid</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_union</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_mid/1/range_mid-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_union/1/range_union-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exact_range_constraint",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_exact</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_exact/1/range_exact-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "managed_soft_overrides_transitive_range",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></dependencyManagement>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "managed_hard_applies_transitive",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_soft</artifactId><version>1</version></dependency></dependencies><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version></dependency></dependencies></dependencyManagement>"#,
+                &[
+                    ("g/range_soft/1/range_soft-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exclude_hard_constraint",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version><exclusions><exclusion><groupId>g</groupId><artifactId>lib</artifactId></exclusion></exclusions></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exclude_leaf_on_nearest",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><exclusions><exclusion><groupId>g</groupId><artifactId>leaf</artifactId></exclusion></exclusions></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exclude_leaf_on_range_winner",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_excluded_leaf</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    (
+                        "g/range_excluded_leaf/1/range_excluded_leaf-1.jar",
+                        Scope::Compile,
+                    ),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_runtime_transitive_compile",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><scope>runtime</scope></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Runtime),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Runtime),
+                ],
+            ),
+            (
+                "direct_compile_transitive_runtime",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_child_runtime</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    (
+                        "g/range_child_runtime/1/range_child_runtime-1.jar",
+                        Scope::Compile,
+                    ),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_compile_transitive_test",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_child_test</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    (
+                        "g/range_child_test/1/range_child_test-1.jar",
+                        Scope::Compile,
+                    ),
+                ],
+            ),
+            (
+                "direct_compile_test_parent",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version><scope>test</scope></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Test),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_compile_optional",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_optional</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/range_optional/1/range_optional-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "classifier_distinct",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>test_range</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/test_range/1/test_range-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3-tests.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "classifier_same",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><type>test-jar</type></dependency><dependency><groupId>g</groupId><artifactId>test_range</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/test_range/1/test_range-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3-tests.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "loser_parent_range",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>choice</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>choice_wrapper</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/choice/1/choice-1.jar", Scope::Compile),
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/choice_wrapper/1/choice_wrapper-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "loser_parent_range_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>choice_wrapper</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>choice</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/choice_wrapper/1/choice_wrapper-1.jar", Scope::Compile),
+                    ("g/choice/1/choice-1.jar", Scope::Compile),
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "stale_transitive_hard_constraints",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>chain</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>chain_range</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>other</artifactId><version>1.0</version></dependency></dependencies>"#,
+                &[
+                    ("g/chain_range/1/chain_range-1.jar", Scope::Compile),
+                    ("g/chain/1.3/chain-1.3.jar", Scope::Compile),
+                    ("g/other/1.3/other-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "stale_transitive_hard_constraints_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>chain_range</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>chain</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>other</artifactId><version>1.0</version></dependency></dependencies>"#,
+                &[
+                    ("g/chain_range/1/chain_range-1.jar", Scope::Compile),
+                    ("g/chain/1.3/chain-1.3.jar", Scope::Compile),
+                    ("g/other/1.3/other-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "ordering_with_marker",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>marker</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/marker/1/marker-1.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, body, expected) in cases {
+            let root = dir.join(name).join("pom.xml");
+            write(&root, &format!("<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>{body}</project>"));
+            let mut resolver = resolver(repo.clone());
+            let effective = resolver.effective(&root, 0).unwrap();
+            let resolved = if use_graph {
+                match range_graph::collect_and_select(&resolver, &effective) {
+                    Ok(plan) => plan.dependencies,
+                    Err(error) => {
+                        wrong.push(format!("{name}: collector {error:?}"));
+                        continue;
+                    }
+                }
+            } else {
+                resolver.resolve_dependencies(&effective)
+            };
+            let actual: Vec<_> = resolved
+                .into_iter()
+                .filter_map(|dep| match dep {
+                    ResolvedDep::Library { jar, scope, .. } => Some((
+                        jar.strip_prefix(&repo)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        scope,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let actual: Vec<_> = actual
+                .iter()
+                .map(|(path, scope)| (path.as_str(), *scope))
+                .collect();
+            if actual != *expected || !resolver.missing.is_empty() {
+                wrong.push(format!(
+                    "{name}: {actual:?}, expected {expected:?}, missing {:?}",
+                    resolver.missing
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The actual reactor range winner is the module's classes, not the
+    /// conflicting direct dependency's installed jar or its transitive leaf.
+    #[test]
+    fn hard_range_can_select_a_reactor_module_over_a_nearer_repository_version() {
+        hard_range_reactor_matrix(false);
+    }
+
+    #[test]
+    fn hard_range_collector_can_select_reactor_module() {
+        hard_range_reactor_matrix(true);
+    }
+
+    fn hard_range_reactor_matrix(use_graph: bool) {
+        let dir = temp_dir(if use_graph {
+            "hard-range-collector-reactor"
+        } else {
+            "hard-range-reactor"
+        });
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.2"] {
+            install_version(&repo, "leaf", version, "");
+            install_version(&repo, "lib", version, &format!("<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>{version}</version></dependency></dependencies>"));
+        }
+        install_version(&repo, "range_exact", "1", &lib_dep("[1.2]"));
+        let lib = dir.join("lib/pom.xml");
+        write(&lib, "<project><groupId>g</groupId><artifactId>lib</artifactId><version>1.2</version><dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.2</version></dependency></dependencies></project>");
+        let app = dir.join("app/pom.xml");
+        write(&app, "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_exact</artifactId><version>1</version></dependency></dependencies></project>");
+        let mut resolver = resolver(repo);
+        resolver.index_reactor(&[lib.clone(), app.clone()]);
+        let effective = resolver.effective(&app, 0).unwrap();
+        let resolved = if use_graph {
+            range_graph::collect_and_select(&resolver, &effective)
+                .unwrap()
+                .dependencies
+        } else {
+            resolver.resolve_dependencies(&effective)
+        };
+        let actual: Vec<_> = resolved
+            .into_iter()
+            .map(|dep| match dep {
+                ResolvedDep::Library { name, .. } => name,
+                ResolvedDep::Module { pom, .. } if pom == lib => "reactor-lib:1.2".into(),
+                _ => "unexpected".into(),
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, ["g:range_exact:1", "reactor-lib:1.2", "g:leaf:1.2"]);
+    }
+
+    #[test]
+    fn hard_range_collector_reports_disjoint_constraints_without_import_side_effects() {
+        let dir = temp_dir("hard-range-collector-disjoint");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0]</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency>"));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Selection(
+                range_graph::SelectError::Conflict { .. }
+            ))
+        ));
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.repository_modules.is_empty());
+        let result = resolver.resolve_dependencies(&effective);
+        assert!(
+            !result.is_empty(),
+            "retain a best-effort classpath for editing"
+        );
+        assert!(
+            resolver.missing.is_empty(),
+            "do not fabricate a missing artifact for a range conflict"
+        );
+        assert_eq!(resolver.messages.len(), 1, "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_collector_declines_incomplete_candidates_without_import_side_effects() {
+        let dir = temp_dir("hard-range-collector-incomplete");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0", "");
+        install_version(&repo, "lib", "1.1", "");
+        std::fs::remove_file(repo.join("g/lib/1.1/lib-1.1.jar")).unwrap();
+        let root = dir.join("app/pom.xml");
+        write(&root, &format!("<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>{}</project>", lib_dep("[1.0,2.0)")));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Incomplete)
+        ));
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.repository_modules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_mediation_commits_only_selected_repository_facts() {
+        let dir = temp_dir("hard-range-selected-facts");
+        let repo = dir.join("repo");
+        install_version(&repo, "old_child", "1", "");
+        install_version(&repo, "new_child", "1", "");
+        install_version(
+            &repo,
+            "lib",
+            "1.0",
+            &format!("<dependencies>{}</dependencies>", dep("old_child", "")),
+        );
+        install_version(
+            &repo,
+            "lib",
+            "1.1",
+            &format!("<dependencies>{}</dependencies>", dep("new_child", "")),
+        );
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let (libs, resolver) = resolve_root(&dir, repo, "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency></dependencies>");
+        assert_eq!(libs, ["g:range:1", "g:lib:1.1", "g:new_child:1"]);
+        let mut facts: Vec<_> = resolver
+            .repository_modules
+            .iter()
+            .map(|coord| coord.artifact.as_str())
+            .collect();
+        facts.sort_unstable();
+        assert_eq!(facts, ["lib", "new_child", "range"]);
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_hard_range_conflict_preserves_warned_best_effort_graph() {
+        let dir = temp_dir("hard-range-incomplete-fallback");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        // Existing local import can use 1.1, but Maven might select the 1.2
+        // descriptor. Do not claim a complete graph without its jar.
+        std::fs::remove_file(repo.join("g/lib/1.2/lib-1.2.jar")).unwrap();
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let (libs, resolver) = resolve_root(&dir, repo, "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency></dependencies>");
+        assert_eq!(libs, ["g:lib:1.0", "g:range:1"]);
+        assert!(resolver.missing.is_empty());
+        assert_eq!(resolver.messages.len(), 1, "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
