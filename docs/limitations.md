@@ -126,8 +126,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   ignored. YAML supports block syntax and single-line flow mappings with scalar values and nested
   maps for key navigation and diagnostics. Scalar values use simple decoding, not general YAML
   type coercion. Anchors, flow sequences, multi-line flow collections and completion inside flow
-  mappings are not supported; keys below `List<Pojo>` / `Map<String, Pojo>` are not completed or
-  checked. HTTP client interfaces are linked to shared contracts by simple name.
+  mappings are not supported. Direct scalar keys below concrete source-backed `List<Pojo>` /
+  `Map<String, Pojo>` elements can be completed for unambiguous JavaBean setters and plain records.
+  Other element types, nested collection-member completion and unknown-key checking remain
+  unsupported. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Maven
