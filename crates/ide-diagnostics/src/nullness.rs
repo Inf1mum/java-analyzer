@@ -52,7 +52,11 @@ enum Var {
 type State = FxHashMap<Var, Nullness>;
 
 /// 两条路径汇合：只保留两边一致的事实。`None` 表示那条路径走不到。
-fn join(a: Option<State>, b: Option<State>) -> Option<State> {
+fn join(
+    a: Option<State>,
+    b: Option<State>,
+    local_contracts: &FxHashMap<LocalId, NullAnnotation>,
+) -> Option<State> {
     match (a, b) {
         (None, other) | (other, None) => other,
         (Some(a), Some(b)) => Some(
@@ -61,7 +65,8 @@ fn join(a: Option<State>, b: Option<State>) -> Option<State> {
                     let y = *b.get(&id)?;
                     if x == y {
                         Some((id, x))
-                    } else if x == Nullness::MaybeNull || y == Nullness::MaybeNull {
+                    } else if x == Nullness::MaybeNull || y == Nullness::MaybeNull
+                        || (!local_contracts.is_empty() && matches!(id, Var::Local(local) if local_contracts.get(&local) == Some(&NullAnnotation::Nullable))) {
                         // 某条路径上可能是 null，汇合后仍然可能是 null
                         Some((id, Nullness::MaybeNull))
                     } else {
@@ -869,6 +874,9 @@ struct Analysis<'a> {
     body_id: BodyId,
     /// 被跟踪的 `@Nullable` 字段
     tracked_fields: FxHashSet<FieldId>,
+    /// Explicit contracts of local declarations, independent of flow facts.
+    local_contracts: FxHashMap<LocalId, NullAnnotation>,
+    may_have_local_contracts: bool,
     result: &'a InferenceResult,
     /// 所在文件的源码文本
     file_text: &'a str,
@@ -999,6 +1007,56 @@ impl Analysis<'_> {
                 }
             }
         }
+    }
+
+    /// A declared local contract supplies the fallback only when the actual
+    /// initializer/assignment does not establish nullness. Keep the flow fact
+    /// even for a bad assignment so a later dereference remains diagnosable.
+    fn assign_value(&mut self, var: Var, value: &SyntaxNode) {
+        let contract = match var {
+            Var::Local(id) => self.local_contracts.get(&id).copied().unwrap_or_default(),
+            Var::Field(_) => NullAnnotation::Unknown,
+        };
+        let known = self.nullness_of(value);
+        if contract == NullAnnotation::NotNull {
+            let name = self.var_name(var);
+            self.check_not_null(
+                value,
+                base_db::tr!(
+                    "局部变量 `{name}` 标注了 @NotNull，却被赋予 null",
+                    "Assigning `null` to local variable `{name}` annotated @NotNull"
+                ),
+                |value| {
+                    base_db::tr!(
+                        "`{value}` 可能是 null，但局部变量 `{name}` 标注了 @NotNull",
+                        "`{value}` may be null but local variable `{name}` is annotated @NotNull"
+                    )
+                },
+            );
+        }
+        // A value from a non-null member, or one the body checks itself, stays unknown,
+        // as it does for a variable without an annotation.
+        let falls_back = contract == NullAnnotation::Nullable
+            && known.is_none()
+            && !self.annotated_not_null(value)
+            && !self.null_checked_text(&strip_parens(value.clone()));
+        let nullness = if falls_back {
+            Some(Nullness::MaybeNull)
+        } else {
+            known
+        };
+        self.set(var, nullness);
+    }
+
+    /// 目标标了 `@NotNull` 的方法调用（包括继承来的和 `@NullMarked` 一类默认的）或字段引用。
+    fn annotated_not_null(&self, expr: &SyntaxNode) -> bool {
+        let expr = strip_parens(expr.clone());
+        let call = ast::MethodCall::cast(expr.clone()).and_then(|c| c.name_ref());
+        let nullness = match call.and_then(|n| self.result.resolution(n.syntax().text_range())) {
+            Some(Resolution::Method(m)) => self.ctx.method(*m).map(|m| m.ret.nullness),
+            _ => self.annotated(&expr).map(|a| a.nullness),
+        };
+        nullness == Some(NullAnnotation::NotNull)
     }
 
     /// 一次可能修改字段的调用之后：判空、赋值得到的字段事实作废。`all` 时连"可能是 null"
@@ -1278,13 +1336,13 @@ impl Analysis<'_> {
                             let (t1, f1) = self.cond(lhs);
                             self.state = t1;
                             let (t2, f2) = self.cond(rhs);
-                            return (t2, join(f1, f2));
+                            return (t2, join(f1, f2, &self.local_contracts));
                         }
                         SyntaxKind::PIPE_PIPE => {
                             let (t1, f1) = self.cond(lhs);
                             self.state = f1;
                             let (t2, f2) = self.cond(rhs);
-                            return (join(t1, t2), f2);
+                            return (join(t1, t2, &self.local_contracts), f2);
                         }
                         SyntaxKind::EQ_EQ | SyntaxKind::NEQ => {
                             let tested = if is_null_literal(rhs) {
@@ -1505,7 +1563,7 @@ impl Analysis<'_> {
                 let otherwise = if_stmt.else_branch();
                 let after_then = self.branch(then.as_ref().map(|s| s.syntax()), when_true);
                 let after_else = self.branch(otherwise.as_ref().map(|s| s.syntax()), when_false);
-                self.state = join(after_then, after_else);
+                self.state = join(after_then, after_else, &self.local_contracts);
             }
             SyntaxKind::WHILE_STMT => {
                 self.kill_assigned_in(node);
@@ -1537,12 +1595,32 @@ impl Analysis<'_> {
             }
             SyntaxKind::DO_WHILE_STMT
             | SyntaxKind::FOR_STMT
-            | SyntaxKind::FOREACH_STMT
             | SyntaxKind::SWITCH_STMT
             | SyntaxKind::SWITCH_EXPR
             | SyntaxKind::LABELED_STMT
             | SyntaxKind::TRY_STMT
             | SyntaxKind::SWITCH_BLOCK => self.opaque(node),
+            SyntaxKind::FOREACH_STMT => {
+                // `for (@Nullable T x : xs)`：每一轮开始时 x 都可能是 null
+                let nullable = ast::ForeachStmt::cast(node.clone())
+                    .and_then(|s| s.param())
+                    .filter(|p| hir::param_null_annotation(p) == NullAnnotation::Nullable)
+                    .and_then(|p| p.name())
+                    .and_then(|n| self.result.local_at_decl(n.syntax().text_range()));
+                if let Some(id) = nullable {
+                    self.local_contracts.insert(id, NullAnnotation::Nullable);
+                }
+                self.kill_assigned_in(node);
+                let entry = self.state.clone();
+                for child in node.children() {
+                    self.state = entry.clone();
+                    if let (Some(id), true) = (nullable, ast::Stmt::can_cast(child.kind())) {
+                        self.set(Var::Local(id), Some(Nullness::MaybeNull));
+                    }
+                    self.node(&child);
+                }
+                self.state = entry;
+            }
 
             // ---- 表达式 ----
             SyntaxKind::VARIABLE_DECLARATOR => {
@@ -1554,11 +1632,28 @@ impl Analysis<'_> {
                     .children()
                     .find(|c| c.kind() == SyntaxKind::NAME)
                     .and_then(|name| self.result.local_at_decl(name.text_range()));
-                if let (Some(id), Some(initializer)) = (declared, initializer) {
+                if let Some(id) = declared {
                     let local = self.result.local(id);
                     if !matches!(local.ty, Ty::Primitive(_)) {
-                        let nullness = self.nullness_of(&initializer);
-                        self.set(Var::Local(id), nullness);
+                        if self.may_have_local_contracts {
+                            if let (Some(decl), Some(variable)) = (
+                                node.parent().and_then(ast::LocalVarDecl::cast),
+                                ast::VariableDeclarator::cast(node.clone()),
+                            ) {
+                                let annotation = hir::local_null_annotation(&decl, &variable);
+                                if annotation != NullAnnotation::Unknown {
+                                    self.local_contracts.insert(id, annotation);
+                                }
+                            }
+                        }
+                        if let Some(initializer) = initializer {
+                            if self.local_contracts.is_empty() {
+                                let nullness = self.nullness_of(&initializer);
+                                self.set(Var::Local(id), nullness);
+                            } else {
+                                self.assign_value(Var::Local(id), &initializer);
+                            }
+                        }
                     }
                 }
             }
@@ -1572,8 +1667,15 @@ impl Analysis<'_> {
                     Some((var, _)) => {
                         self.node(rhs);
                         let simple = operator(node) == Some(SyntaxKind::EQ);
-                        let nullness = if simple { self.nullness_of(rhs) } else { None };
-                        self.set(var, nullness);
+                        if simple
+                            && !self.local_contracts.is_empty()
+                            && matches!(var, Var::Local(_))
+                        {
+                            self.assign_value(var, rhs);
+                        } else {
+                            let nullness = if simple { self.nullness_of(rhs) } else { None };
+                            self.set(var, nullness);
+                        }
                     }
                     None => {
                         self.node(lhs);
@@ -1583,7 +1685,7 @@ impl Analysis<'_> {
             }
             SyntaxKind::UNARY_EXPR if operator(node) == Some(SyntaxKind::BANG) => {
                 let (t, f) = self.cond(node);
-                self.state = join(t, f);
+                self.state = join(t, f, &self.local_contracts);
             }
             SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => {
                 self.children(node);
@@ -1603,14 +1705,14 @@ impl Analysis<'_> {
                     )
                 ) {
                     let (t, f) = self.cond(node);
-                    self.state = join(t, f);
+                    self.state = join(t, f, &self.local_contracts);
                 } else {
                     self.children(node);
                 }
             }
             SyntaxKind::INSTANCEOF_EXPR => {
                 let (t, f) = self.cond(node);
-                self.state = join(t, f);
+                self.state = join(t, f, &self.local_contracts);
             }
             SyntaxKind::CONDITIONAL_EXPR => {
                 let parts = exprs(node);
@@ -1621,7 +1723,7 @@ impl Analysis<'_> {
                 let (when_true, when_false) = self.cond(condition);
                 let after_then = self.branch(Some(then), when_true);
                 let after_else = self.branch(Some(otherwise), when_false);
-                self.state = join(after_then, after_else);
+                self.state = join(after_then, after_else, &self.local_contracts);
             }
             SyntaxKind::METHOD_CALL => {
                 let Some(call) = ast::MethodCall::cast(node.clone()) else {
@@ -1871,6 +1973,9 @@ fn analyze(
         state: Some(State::default()),
         out: Vec::new(),
         tracked_fields,
+        local_contracts: FxHashMap::default(),
+        may_have_local_contracts: file_text[node.text_range()].contains('@')
+            || file_text[node.text_range()].contains("\\u"),
     };
     let fields: Vec<FieldId> = analysis.tracked_fields.iter().copied().collect();
     for field in fields {
@@ -2018,6 +2123,121 @@ mod tests {
                 (d.code, source[range].to_owned())
             })
             .collect()
+    }
+
+    #[test]
+    fn local_variable_annotations_are_flow_contracts() {
+        let diags = nullness(
+            r#"
+import java.lang.annotation.*;
+import java.util.List;
+import java.util.Objects;
+
+@Target({ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE, ElementType.METHOD, ElementType.PARAMETER})
+@interface Nullable {}
+@Target({ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE, ElementType.METHOD, ElementType.PARAMETER})
+@interface NotNull {}
+
+class Main {
+    String unknown() { return null; }
+    String[] unknownArray() { return null; }
+    List<String> unknownList() { return null; }
+    @NotNull String known() { return ""; }
+    @Nullable String maybe() { return null; }
+
+    void nullable() {
+        @Nullable String a = unknown();
+        a.trim();
+        a = "";
+        a.trim();
+        a = unknown();
+        a.trim();
+        @Nullable var inferred = unknown();
+        inferred.trim();
+        @Nullable String uninitialized;
+        uninitialized = unknown();
+        uninitialized.trim();
+    }
+
+    void refinements(boolean flag) {
+        @Nullable String guarded = unknown();
+        if (guarded == null) return;
+        guarded.trim();
+        @Nullable String asserted = unknown();
+        Objects.requireNonNull(asserted);
+        asserted.trim();
+        @Nullable String joined = unknown();
+        if (joined != null) { joined.trim(); }
+        joined.trim();
+        @Nullable String merged = unknown();
+        if (flag) { merged = ""; } else { merged = ""; }
+        merged.trim();
+        @Nullable String literal = "";
+        literal.trim();
+        @Nullable String declaredNonNull = known();
+        declaredNonNull.trim();
+    }
+
+    void notNull() {
+        @NotNull String a = null;
+        @NotNull String b = maybe();
+        @NotNull String c;
+        c = null;
+        c = "";
+        c = maybe();
+        @NotNull String ok = unknown();
+        ok = known();
+    }
+
+    void typeUse() {
+        @Nullable String[] element = unknownArray();
+        int n = element.length;
+        String @Nullable [] container = unknownArray();
+        int m = container.length;
+        List<@Nullable String> values = unknownList();
+        int count = values.size();
+        @Nullable String normal = unknown(), suffix[];
+        normal.trim();
+        suffix = unknownArray();
+        int len = suffix.length;
+    }
+
+    void shadow() {
+        { @Nullable String x = unknown(); x.trim(); }
+        { String x = unknown(); x.trim(); }
+    }
+}
+"#,
+        );
+        let derefs: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NullableDereference)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let violations: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NullabilityViolation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            derefs,
+            [
+                "a",
+                "a",
+                "inferred",
+                "uninitialized",
+                "joined",
+                "container",
+                "normal",
+                "x"
+            ],
+            "{diags:?}"
+        );
+        assert_eq!(
+            violations,
+            ["null", "maybe()", "null", "maybe()"],
+            "{diags:?}"
+        );
     }
 
     #[test]
@@ -2240,5 +2460,69 @@ class A {
             diags,
             [(DiagnosticCode::NullabilityViolation, "null".to_owned())]
         );
+    }
+
+    /// 方法体放进类里，加上几个可以调用的方法。
+    fn nullness_in_body(body: &str) -> Vec<(DiagnosticCode, String)> {
+        nullness(&format!(
+            r#"
+import org.jetbrains.annotations.*;
+import java.util.List;
+class A {{
+    String plain() {{ return ""; }}
+    @NotNull String present() {{ return ""; }}
+    void use(List<String> list) {{ {body} }}
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn nullable_loop_variable_may_be_null_in_every_round() {
+        for body in [
+            "for (@Nullable String s : list) { s.trim(); }",
+            "for (@Nullable String s : list) { if (s == null) continue; s.trim(); s = plain(); s.trim(); }",
+        ] {
+            assert_eq!(
+                nullness_in_body(body),
+                [(DiagnosticCode::NullableDereference, "s".to_owned())],
+                "{body}"
+            );
+        }
+        for body in [
+            "for (@Nullable String s : list) { if (s != null) s.trim(); }",
+            "for (@Nullable String s : list) { if (s == null) continue; s.trim(); }",
+            "for (String s : list) { s.trim(); }",
+        ] {
+            assert_eq!(nullness_in_body(body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn nullable_local_with_a_non_null_or_checked_value() {
+        for body in [
+            "@Nullable String s = (present()); s.trim();",
+            // 注解说明不为 null，但不据此断言条件恒定
+            "@Nullable String s = present(); if (s == null) return; s.trim();",
+            "if (plain() != null) { @Nullable String s = plain(); s.trim(); }",
+            "@Nullable String s; if (plain() == null) return; s = plain(); s.trim();",
+        ] {
+            assert_eq!(nullness_in_body(body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn nullable_local_initialized_by_a_non_null_default() {
+        let diags = nullness(
+            r#"
+import org.jspecify.annotations.*;
+@NullMarked
+class A {
+    String plain() { return ""; }
+    void use() { @Nullable String s = plain(); s.trim(); s = plain(); s.trim(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 }

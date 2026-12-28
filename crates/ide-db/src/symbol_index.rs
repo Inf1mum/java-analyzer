@@ -5,11 +5,11 @@
 //! - 源码符号：类、字段、方法；任何文件的签名变化后惰性重建；
 //! - 二进制类：依赖和 JDK 里的公开类；只在类路径变化时重建。
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
-use base_db::{workspace, Db, SourceFile};
+use base_db::{workspace, Db, SourceFile, WindowScope};
 use classfile::access;
-use hir::{item_tree, ClassId, Definition, FieldId, MethodId, Modifiers};
+use hir::{item_tree, ClassId, ClassOrigin, Definition, FieldId, MethodId, Modifiers};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -17,41 +17,86 @@ use crate::{fuzzy::fuzzy_score, SymbolKind};
 
 /// 名字 → 条目 的模糊检索结构。
 pub struct NameIndex<T> {
-    /// 所有小写名字首尾相接；第 `i` 个名字是 `lowercased[offsets[i]..offsets[i + 1]]`
-    /// （全部名字的总长远小于 `u32::MAX` 字节）
+    /// Distinct folded names concatenated in index order. Each group shares
+    /// its byte prefilter and spans one or more entries.
     lowercased: Vec<u8>,
     offsets: Vec<u32>,
     /// 每个小写名字里出现过的字节（取低 5 位）。冲突只会让候选多做一次子序列检查。
     masks: Vec<u32>,
+    /// Entry offsets of the distinct folded-name groups, including a sentinel.
+    /// Empty for low-duplication indexes, which retain the original flat
+    /// scan and per-entry keys.
+    group_starts: Vec<u32>,
     /// 按小写名字排序；小写形式相同的挨在一起
     entries: Vec<(SmolStr, T)>,
 }
 
 impl<T> NameIndex<T> {
     pub fn build(items: Vec<(SmolStr, T)>) -> NameIndex<T> {
+        Self::build_inner(items, false)
+    }
+
+    fn build_grouped(items: Vec<(SmolStr, T)>) -> NameIndex<T> {
+        Self::build_inner(items, true)
+    }
+
+    fn build_inner(items: Vec<(SmolStr, T)>, allow_grouping: bool) -> NameIndex<T> {
         let mut keyed: Vec<(String, SmolStr, T)> = items
             .into_iter()
             .map(|(name, item)| (fold_symbol_name(&name), name, item))
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let duplicates = if allow_grouping {
+            keyed
+                .windows(2)
+                .filter(|pair| pair[0].0 == pair[1].0)
+                .count()
+        } else {
+            0
+        };
+        // Keep the original flat representation for type and completion
+        // indexes, and for source chunks with mostly unique names.
+        let grouped = duplicates > 0 && duplicates >= keyed.len().div_ceil(8);
+        let groups = if grouped {
+            keyed.len() - duplicates
+        } else {
+            keyed.len()
+        };
         let mut lowercased = Vec::new();
-        let mut offsets = Vec::with_capacity(keyed.len() + 1);
-        let mut masks = Vec::with_capacity(keyed.len());
+        let mut offsets = Vec::with_capacity(groups + 1);
+        let mut masks = Vec::with_capacity(groups);
+        let mut group_starts = Vec::with_capacity(if grouped { groups + 1 } else { 0 });
         offsets.push(0);
-        for (key, _, _) in &keyed {
-            masks.push(byte_mask(key.as_bytes()));
-            lowercased.extend_from_slice(key.as_bytes());
-            offsets.push(lowercased.len() as u32);
+        if grouped {
+            let mut previous = None;
+            for (i, (key, _, _)) in keyed.iter().enumerate() {
+                if previous == Some(key.as_str()) {
+                    continue;
+                }
+                previous = Some(key.as_str());
+                group_starts.push(i as u32);
+                masks.push(byte_mask(key.as_bytes()));
+                lowercased.extend_from_slice(key.as_bytes());
+                offsets.push(lowercased.len() as u32);
+            }
+            group_starts.push(keyed.len() as u32);
+        } else {
+            for (key, _, _) in &keyed {
+                masks.push(byte_mask(key.as_bytes()));
+                lowercased.extend_from_slice(key.as_bytes());
+                offsets.push(lowercased.len() as u32);
+            }
         }
-        let entries = keyed
-            .into_iter()
-            .map(|(_, name, item)| (name, item))
-            .collect();
+        lowercased.shrink_to_fit();
+        // Collecting would keep the larger buffer of keyed
+        let mut entries = Vec::with_capacity(keyed.len());
+        entries.extend(keyed.into_iter().map(|(_, name, item)| (name, item)));
         NameIndex {
             lowercased,
             offsets,
             masks,
+            group_starts,
             entries,
         }
     }
@@ -72,10 +117,18 @@ impl<T> NameIndex<T> {
         &self.lowercased[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 
+    fn group(&self, i: usize) -> std::ops::Range<usize> {
+        if self.group_starts.is_empty() {
+            i..i + 1
+        } else {
+            self.group_starts[i] as usize..self.group_starts[i + 1] as usize
+        }
+    }
+
     /// 名字恰好是 `name`（区分大小写）的全部条目，按索引里的顺序。不像 [`Self::search`] 那样截断。
     pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a SmolStr, &'a T)> + 'a {
         let lower = fold_symbol_name(name);
-        let (mut lo, mut hi) = (0, self.entries.len());
+        let (mut lo, mut hi) = (0, self.masks.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
             if self.key(mid) < lower.as_bytes() {
@@ -84,8 +137,16 @@ impl<T> NameIndex<T> {
                 hi = mid;
             }
         }
-        (lo..self.entries.len())
-            .take_while(move |&i| self.key(i) == lower.as_bytes())
+        let grouped = !self.group_starts.is_empty();
+        let range = if !grouped {
+            lo..self.entries.len()
+        } else if lo < self.masks.len() && self.key(lo) == lower.as_bytes() {
+            self.group(lo)
+        } else {
+            0..0
+        };
+        range
+            .take_while(move |&i| grouped || self.key(i) == lower.as_bytes())
             .map(|i| (&self.entries[i].0, &self.entries[i].1))
             .filter(move |(found, _)| found.as_str() == name)
     }
@@ -94,16 +155,18 @@ impl<T> NameIndex<T> {
     ///
     /// 先顺序扫描掩码，缺任何一个字节就跳过，不必读取名字。剩下的按子序列规则逐个核对。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &T)> {
-        Self::search_many([self], query, limit, |_| true)
+        Self::search_many([self], query, limit, |_| true, |_| true)
     }
 
     /// 各组共用同一份查询和候选缓冲区。只排最后留下的结果，不必逐组排序再合并。
-    /// `keep` 在截断之前筛掉不要的条目，免得它们占掉前 `limit` 个名额。
+    /// `keep` 和 `visible` 在截断之前筛掉不要的条目，免得它们占掉前 `limit` 个名额。`visible` 要查
+    /// 别的表：截断时才问，都看得到时只问排在前 `limit` 个的。
     fn search_many<'a>(
         indexes: impl IntoIterator<Item = &'a Self>,
         query: &str,
         limit: usize,
         keep: impl Fn(&T) -> bool,
+        visible: impl Fn(&T) -> bool,
     ) -> Vec<(i32, &'a SmolStr, &'a T)> {
         if query.is_empty() || limit == 0 {
             return Vec::new();
@@ -111,41 +174,99 @@ impl<T> NameIndex<T> {
         let lower = fold_symbol_name(query).into_bytes();
         let required = byte_mask(&lower);
         // 同分同名时按原下标（先组号再组内位置）维持稳定顺序。
-        let rank = |a: &(i32, &SmolStr, usize, &T), b: &(i32, &SmolStr, usize, &T)| {
+        type Hit<'a, T> = (i32, &'a SmolStr, usize, &'a T);
+        let rank = |a: &Hit<T>, b: &Hit<T>| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(b.1))
                 .then_with(|| a.2.cmp(&b.2))
         };
+        // 留下看得到的前 `limit` 个（不排序），返回排在它们后面的第一个；第二项记着已经问过
+        let truncate = |res: &mut Vec<(Hit<'a, T>, bool)>| {
+            let mut ask = limit;
+            loop {
+                if res.len() > limit {
+                    res.select_nth_unstable_by(limit, |(a, _), (b, _)| rank(a, b));
+                }
+                let (count, mut place) = (res.len(), 0);
+                res.retain_mut(|(hit, seen)| {
+                    place += 1;
+                    if place <= ask && !*seen {
+                        *seen = visible(hit.3);
+                    }
+                    place > ask || *seen
+                });
+                if res.len() == count {
+                    let next = res.get(limit).map(|(hit, _)| *hit);
+                    res.truncate(limit);
+                    break next;
+                }
+                // 有看不到的：后面的要补上来。剩下的一次问完，只问补上来的可能要选很多轮
+                ask = usize::MAX;
+            }
+        };
         let mut base = 0;
         let mut res = Vec::new();
+        // 前面至少有 `limit` 个：排在它后面的不可能留下
+        let mut floor: Option<Hit<T>> = None;
         let batch = limit.saturating_mul(4);
+        let mut add = |hit: Hit<'a, T>| {
+            if floor.is_some_and(|floor| rank(&hit, &floor).is_gt()) {
+                return;
+            }
+            res.push((hit, false));
+            // 短前缀能命中几万个名字；定期丢掉不可能进入前 limit 的候选。
+            if res.len() == batch {
+                floor = truncate(&mut res).or(floor);
+            }
+        };
         for index in indexes {
-            for (i, &mask) in index.masks.iter().enumerate() {
-                if mask & required != required || !contains_in_order(index.key(i), &lower) {
-                    continue;
+            if index.group_starts.is_empty() {
+                // Keep the flat scan hot for indexes of mostly unique names.
+                for (i, &mask) in index.masks.iter().enumerate() {
+                    if mask & required != required || !contains_in_order(index.key(i), &lower) {
+                        continue;
+                    }
+                    let (name, item) = &index.entries[i];
+                    if !keep(item) {
+                        continue;
+                    }
+                    if let Some(score) = fuzzy_score(query, name) {
+                        add((score, name, base + i, item));
+                    }
                 }
-                let (name, item) = &index.entries[i];
-                if !keep(item) {
-                    continue;
-                }
-                if let Some(score) = fuzzy_score(query, name) {
-                    res.push((score, name, base + i, item));
-                    // 短前缀能命中几万个名字；定期丢掉不可能进入前 limit 的候选。
-                    if res.len() == batch {
-                        res.select_nth_unstable_by(limit, rank);
-                        res.truncate(limit);
+            } else {
+                for (group, &mask) in index.masks.iter().enumerate() {
+                    if mask & required != required || !contains_in_order(index.key(group), &lower) {
+                        continue;
+                    }
+                    // Matching is case-sensitive for uppercase query characters;
+                    // only reuse the score for the exact same spelling.
+                    let mut last = None;
+                    for i in index.group(group) {
+                        let (name, item) = &index.entries[i];
+                        if !keep(item) {
+                            continue;
+                        }
+                        let score = match last {
+                            Some((previous, score)) if previous == name => score,
+                            _ => {
+                                let score = fuzzy_score(query, name);
+                                last = Some((name, score));
+                                score
+                            }
+                        };
+                        if let Some(score) = score {
+                            add((score, name, base + i, item));
+                        }
                     }
                 }
             }
             base += index.len();
         }
-        if res.len() > limit {
-            res.select_nth_unstable_by(limit, rank);
-            res.truncate(limit);
-        }
-        res.sort_unstable_by(rank);
+        truncate(&mut res);
+        res.sort_unstable_by(|(a, _), (b, _)| rank(a, b));
         res.into_iter()
-            .map(|(score, name, _, item)| (score, name, item))
+            .map(|((score, name, _, item), _)| (score, name, item))
             .collect()
     }
 }
@@ -222,65 +343,112 @@ fn class_kind(summary: &classfile::ClassSummary) -> SymbolKind {
     }
 }
 
+/// 平台 `platform` 上叫 `binary_name` 的类在 `scope` 里的第一份。主副本可能是别的窗口的源码，或者别的
+/// 窗口的 jar 里的那一份。
+fn copy_in_scope(
+    db: &dyn Db,
+    scope: WindowScope,
+    platform: hir::Platform,
+    binary_name: &str,
+) -> Option<(ClassId, ClassOrigin)> {
+    let mut copies = hir::class_copies(db, platform, binary_name).into_iter();
+    copies.find(|(_, origin)| match origin {
+        ClassOrigin::Source { file, .. } => scope.has_file(db, file.file_id(db)),
+        ClassOrigin::Binary { container } => scope.has_container(db, *container),
+    })
+}
+
 impl SymbolIndex {
+    fn name(&self, idx: u32) -> &SmolStr {
+        &self.class_path.summaries()[idx as usize].name
+    }
+
+    /// 类有没有哪一份在 `scope` 里。多半是生效的那一份，不必按名字查。
+    fn is_visible(&self, db: &dyn Db, scope: WindowScope, idx: u32) -> bool {
+        if scope == WindowScope::All {
+            return true;
+        }
+        let class_paths = workspace(db).class_paths(db);
+        let platform = self.platform.index();
+        let first = class_paths.global(platform, self.class_path.container_of_summary(idx));
+        scope.has_container(db, first)
+            || class_paths
+                .containers_of(platform, self.name(idx))
+                .any(|container| scope.has_container(db, container))
+    }
+
     fn entry(&self, db: &dyn Db, (idx, kind): (u32, SymbolKind)) -> SymbolEntry {
-        let summary = &self.class_path.summaries()[idx as usize];
+        let name = self.name(idx);
         SymbolEntry {
-            def: Definition::Class(ClassId::primary(db, self.platform, &summary.name)),
+            def: Definition::Class(ClassId::primary(db, self.platform, name)),
             kind,
-            container: container_of(&summary.name),
+            container: container_of(name),
             deprecated: false,
         }
     }
 
-    pub fn search(
-        &self,
-        db: &dyn Db,
-        query: &str,
-        limit: usize,
-    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        self.search_kinds(db, query, limit, |_| true)
+    /// 同 [`Self::entry`]，类是 `scope` 里的那一份。
+    fn own_entry(&self, db: &dyn Db, scope: WindowScope, item: (u32, SymbolKind)) -> SymbolEntry {
+        let mut entry = self.entry(db, item);
+        if scope != WindowScope::All {
+            if let Some((own, _)) = copy_in_scope(db, scope, self.platform, self.name(item.0)) {
+                entry.def = Definition::Class(own);
+            }
+        }
+        entry
     }
 
-    /// 同 [`Self::search`]，只留种类让 `keep` 接受的类（在截断之前筛）。
+    /// 模糊检索 `scope` 里种类让 `keep` 接受的类（在截断之前筛）。类都是主副本：补全会换成文件
+    /// 看得到的那一份。
     pub fn search_kinds(
         &self,
         db: &dyn Db,
+        scope: WindowScope,
         query: &str,
         limit: usize,
         keep: impl Fn(SymbolKind) -> bool,
     ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        NameIndex::search_many([&self.index], query, limit, |&(_, kind)| keep(kind))
-            .into_iter()
-            .map(|(score, name, &item)| (score, name, self.entry(db, item)))
-            .collect()
-    }
-
-    /// 同 [`Self::search`]，不含编号更小的平台上也有的类（在截断之前筛）。
-    fn search_new(
-        &self,
-        db: &dyn Db,
-        query: &str,
-        limit: usize,
-    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        let summaries = self.class_path.summaries();
-        NameIndex::search_many([&self.index], query, limit, |&(idx, _)| {
-            !hir::is_on_earlier_platform(db, self.platform, &summaries[idx as usize].name)
-        })
+        NameIndex::search_many(
+            [&self.index],
+            query,
+            limit,
+            |&(_, kind)| keep(kind),
+            |&(idx, _)| self.is_visible(db, scope, idx),
+        )
         .into_iter()
         .map(|(score, name, &item)| (score, name, self.entry(db, item)))
         .collect()
     }
 
-    /// 名字恰好是 `name` 的全部条目（不截断）。
+    /// 模糊检索 `scope` 里的类，不含编号更小的平台上也有的（在截断之前筛）。
+    fn search_new(
+        &self,
+        db: &dyn Db,
+        scope: WindowScope,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        let visible = |&(idx, _): &(u32, SymbolKind)| {
+            self.is_visible(db, scope, idx)
+                && !hir::is_on_earlier_platform(db, self.platform, self.name(idx), scope)
+        };
+        NameIndex::search_many([&self.index], query, limit, |_| true, visible)
+            .into_iter()
+            .map(|(score, name, &item)| (score, name, self.own_entry(db, scope, item)))
+            .collect()
+    }
+
+    /// `scope` 里名字恰好是 `name` 的全部条目（不截断）。
     pub fn exact<'a>(
         &'a self,
         db: &'a dyn Db,
+        scope: WindowScope,
         name: &'a str,
     ) -> impl Iterator<Item = SymbolEntry> + 'a {
         self.index
             .exact(name)
-            .map(move |(_, &item)| self.entry(db, item))
+            .filter(move |(_, &(idx, _))| self.is_visible(db, scope, idx))
+            .map(move |(_, &item)| self.own_entry(db, scope, item))
     }
 
     pub fn len(&self) -> usize {
@@ -481,12 +649,16 @@ impl std::fmt::Debug for SourceChunk {
 /// 按文件号顺序分组建立的索引：一个文件的条目变了只重建它所在的那一组，检索时逐组查找再合并。
 ///
 /// 各组只依赖组里的文件：编辑一个文件之后，别的组靠耐久度就能确认没变，不用逐个文件核对。
-pub struct SourceIndex {
+///
+/// 各组整个进程一份，检索时只给出 `scope` 里的文件的条目。
+pub struct SourceIndex<'db> {
+    db: &'db dyn Db,
+    scope: WindowScope,
     chunks: Vec<Arc<SourceChunk>>,
     fixups: Arc<ClassFixups>,
 }
 
-impl SourceIndex {
+impl SourceIndex<'_> {
     /// 模糊检索，按分数从高到低返回至多 `limit` 条；结果和把所有条目放进一个索引时相同。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, SymbolEntry)> {
         self.search_kinds(query, limit, |_| true)
@@ -499,11 +671,21 @@ impl SourceIndex {
         limit: usize,
         keep: impl Fn(SymbolKind) -> bool,
     ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        // 别的窗口的条目常常比自己的多：打分之前就去掉。一个文件有很多条目，每次检索只问一次
+        let files = RefCell::new(FxHashMap::default());
+        let visible = |file: SourceFile| {
+            self.scope == WindowScope::All
+                || *files
+                    .borrow_mut()
+                    .entry(file)
+                    .or_insert_with(|| self.is_visible(file))
+        };
         NameIndex::search_many(
             self.chunks.iter().map(|chunk| &chunk.index),
             query,
             limit,
-            |(entry, _)| keep(entry.kind),
+            |(entry, file)| keep(entry.kind) && visible(*file),
+            |_| true,
         )
         .into_iter()
         .map(|(score, name, (entry, file))| (score, name, self.fix(entry, *file)))
@@ -515,8 +697,13 @@ impl SourceIndex {
         self.chunks
             .iter()
             .flat_map(|chunk| chunk.index.exact(name))
+            .filter(|(_, (_, file))| self.is_visible(*file))
             .map(|(_, (entry, file))| self.fix(entry, *file))
             .collect()
+    }
+
+    fn is_visible(&self, file: SourceFile) -> bool {
+        self.scope == WindowScope::All || self.scope.has_file(self.db, file.file_id(self.db))
     }
 
     /// 重复声明的类：条目里记的是主副本，换成这个文件里的那一份。
@@ -537,6 +724,7 @@ impl SourceIndex {
         entry
     }
 
+    /// 全部条目的个数，不看范围。
     pub fn len(&self) -> usize {
         self.chunks.iter().map(|chunk| chunk.index.len()).sum()
     }
@@ -579,6 +767,7 @@ fn build_chunk(
     platform: hir::Platform,
     chunk: u32,
     symbols: fn(&dyn Db, SourceFile) -> FileSymbols,
+    group_names: bool,
     keep: impl Fn(&SymbolEntry) -> bool,
 ) -> SourceChunk {
     let mut items: Vec<(SmolStr, (SymbolEntry, SourceFile))> = Vec::new();
@@ -591,7 +780,11 @@ fn build_chunk(
         );
     }
     SourceChunk {
-        index: NameIndex::build(items),
+        index: if group_names {
+            NameIndex::build_grouped(items)
+        } else {
+            NameIndex::build(items)
+        },
     }
 }
 
@@ -602,7 +795,9 @@ fn symbol_chunk(
     platform: hir::Platform,
     chunk: u32,
 ) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, platform, chunk, file_symbols, |_| true))
+    Arc::new(build_chunk(db, platform, chunk, file_symbols, true, |_| {
+        true
+    }))
 }
 
 // 只有类的增删、改名、过时标记的变化会改变它：改方法签名、加方法都不会让它重建
@@ -613,9 +808,14 @@ fn type_chunk(
     platform: hir::Platform,
     chunk: u32,
 ) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, platform, chunk, file_symbols, |entry| {
-        matches!(entry.def, Definition::Class(_))
-    }))
+    Arc::new(build_chunk(
+        db,
+        platform,
+        chunk,
+        file_symbols,
+        false,
+        |entry| matches!(entry.def, Definition::Class(_)),
+    ))
 }
 
 // 只依赖各文件的静态成员名：方法体、非静态成员的改动不会让它重建
@@ -631,6 +831,7 @@ fn static_member_chunk(
         platform,
         chunk,
         file_static_members,
+        false,
         |_| true,
     ))
 }
@@ -639,7 +840,8 @@ fn chunked(
     db: &dyn Db,
     platforms: impl IntoIterator<Item = hir::Platform>,
     build: fn(&dyn Db, base_db::Workspace, hir::Platform, u32) -> Arc<SourceChunk>,
-) -> SourceIndex {
+    scope: WindowScope,
+) -> SourceIndex<'_> {
     let ws = workspace(db);
     let mut chunks = Vec::new();
     for platform in platforms {
@@ -648,20 +850,26 @@ fn chunked(
         chunks.extend((0..count).map(|chunk| build(db, ws, platform, chunk)));
     }
     SourceIndex {
+        db,
+        scope,
         chunks,
         fixups: class_fixups(db),
     }
 }
 
 /// 全部工作区源码里的类、字段、方法。
-pub fn source_symbol_index(db: &dyn Db) -> SourceIndex {
-    chunked(db, hir::Platform::all(db), symbol_chunk)
+pub fn source_symbol_index(db: &dyn Db, scope: WindowScope) -> SourceIndex<'_> {
+    chunked(db, hir::Platform::all(db), symbol_chunk, scope)
 }
 
 /// 平台 `platform` 的工作区源码里的类（不含成员）：补全未导入的类型、补 import 时用，
 /// 条目比全部符号少得多。
-pub fn source_type_index(db: &dyn Db, platform: hir::Platform) -> SourceIndex {
-    chunked(db, [platform], type_chunk)
+pub fn source_type_index(
+    db: &dyn Db,
+    platform: hir::Platform,
+    scope: WindowScope,
+) -> SourceIndex<'_> {
+    chunked(db, [platform], type_chunk, scope)
 }
 
 /// 同名的类谁排在前面（小的在前）：顶层类先于嵌套类，`java.lang` / `java.util` 最先，
@@ -795,14 +1003,15 @@ fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolS
     Arc::new(paths)
 }
 
-/// 平台 `platform` 上要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
-/// 不含工作区自己的类。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
+/// 平台 `platform` 上要收录静态成员的库类：`scope` 里的工作区文件 import 过的类（含 `import static` 的所属类）
+/// 加上常用类，不含工作区自己的类；都是 `scope` 里的那一份，成员以它为准。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
 /// 下游的索引也就不会重建。
 #[salsa::tracked(returns(clone))]
 fn static_member_library_classes(
     db: &dyn Db,
     ws: base_db::Workspace,
     platform: hir::Platform,
+    scope: WindowScope,
 ) -> Arc<Vec<ClassId>> {
     let workspace_files = workspace_source_files(db, ws, platform);
     let workspace_set: rustc_hash::FxHashSet<SourceFile> =
@@ -810,6 +1019,9 @@ fn static_member_library_classes(
     let mut seen_paths: rustc_hash::FxHashSet<Vec<SmolStr>> = rustc_hash::FxHashSet::default();
     let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
     for file in workspace_files.iter() {
+        if !scope.has_file(db, file.file_id(db)) {
+            continue;
+        }
         for path in file_imported_class_paths(db, *file).iter() {
             if !seen_paths.contains(path) {
                 classes.extend(hir::resolve_qualified_class(db, platform, path));
@@ -824,6 +1036,10 @@ fn static_member_library_classes(
     );
     let mut classes: Vec<ClassId> = classes
         .into_iter()
+        .filter_map(|class| match scope {
+            WindowScope::All => Some(class),
+            _ => copy_in_scope(db, scope, platform, &class.binary_name(db)).map(|(own, _)| own),
+        })
         // 工作区自己的类由源码索引负责
         .filter(|&class| {
             !hir::class_source_file(db, class).is_some_and(|file| workspace_set.contains(&file))
@@ -857,9 +1073,10 @@ fn library_static_members(
     db: &dyn Db,
     ws: base_db::Workspace,
     platform: hir::Platform,
+    scope: WindowScope,
 ) -> Arc<LibraryStaticMembers> {
     let mut items: Vec<(SmolStr, ClassId)> = Vec::new();
-    for &class in static_member_library_classes(db, ws, platform).iter() {
+    for &class in static_member_library_classes(db, ws, platform, scope).iter() {
         let names = library_class_static_names(db, ws, class);
         items.extend(names.iter().map(|name| (name.clone(), class)));
     }
@@ -878,9 +1095,14 @@ pub struct StaticMemberHit {
 
 /// 平台 `platform` 上声明了名为 `name` 的可静态导入成员的类（同名全部给出，不截断）：补全按前缀模糊检索同一份索引，
 /// 解析不了的简单名上的"静态导入"快速修复按全名精确查。
-pub fn static_member_owners(db: &dyn Db, platform: hir::Platform, name: &str) -> Vec<ClassId> {
-    let source = chunked(db, [platform], static_member_chunk);
-    let library = library_static_members(db, workspace(db), platform);
+pub fn static_member_owners(
+    db: &dyn Db,
+    platform: hir::Platform,
+    scope: WindowScope,
+    name: &str,
+) -> Vec<ClassId> {
+    let source = chunked(db, [platform], static_member_chunk, scope);
+    let library = library_static_members(db, workspace(db), platform, scope);
     let mut classes: Vec<ClassId> = source
         .exact(name)
         .into_iter()
@@ -898,7 +1120,7 @@ pub fn static_member_owners(db: &dyn Db, platform: hir::Platform, name: &str) ->
 
 /// 工作区源码里声明了枚举常量 `name` 的枚举。
 pub fn source_enums_with_constant(db: &dyn Db, name: &str) -> Vec<ClassId> {
-    source_symbol_index(db)
+    source_symbol_index(db, WindowScope::All)
         .exact(name)
         .into_iter()
         .filter(|entry| entry.kind == SymbolKind::EnumConstant)
@@ -949,11 +1171,12 @@ pub fn library_enums(db: &dyn Db, platform: hir::Platform) -> Vec<ClassId> {
 pub fn search_static_members(
     db: &dyn Db,
     platform: hir::Platform,
+    scope: WindowScope,
     query: &str,
     limit: usize,
 ) -> Vec<StaticMemberHit> {
-    let source = chunked(db, [platform], static_member_chunk);
-    let library = library_static_members(db, workspace(db), platform);
+    let source = chunked(db, [platform], static_member_chunk, scope);
+    let library = library_static_members(db, workspace(db), platform, scope);
     let mut hits: Vec<StaticMemberHit> = source
         .search(query, limit)
         .into_iter()
@@ -1004,6 +1227,7 @@ pub struct Symbol {
 /// 几个平台上都有的库类只列一次。
 pub fn search_symbols(
     db: &dyn Db,
+    scope: WindowScope,
     query: &str,
     limit: usize,
     include_libraries: bool,
@@ -1013,17 +1237,19 @@ pub fn search_symbols(
         entry,
         score: score + bonus,
     };
-    let source = source_symbol_index(db);
+    let source = source_symbol_index(db, scope);
     let mut res: Vec<Symbol> = source
         .search(query, limit)
         .into_iter()
         .map(|hit| to_symbol(hit, 5))
         .collect();
     if include_libraries {
-        for platform in hir::Platform::all(db) {
+        for platform in
+            hir::Platform::all(db).filter(|platform| scope.has_platform(db, platform.index()))
+        {
             res.extend(
                 binary_class_index(db, platform)
-                    .search_new(db, query, limit)
+                    .search_new(db, scope, query, limit)
                     .into_iter()
                     .map(|hit| to_symbol(hit, 0)),
             );
@@ -1165,10 +1391,148 @@ mod tests {
             let hits = all.search(query, usize::MAX);
             for limit in [0, 1, 7, 33, 120, 350] {
                 assert_eq!(
-                    NameIndex::search_many(&chunks, query, limit, |_| true),
+                    NameIndex::search_many(&chunks, query, limit, |_| true, |_| true),
                     hits[..limit.min(hits.len())]
                 );
+                // 看不到的不占名额
+                let odd = |i: &usize| i % 2 == 1;
+                let visible = hits.iter().filter(|(_, _, i)| odd(i)).copied();
+                assert_eq!(
+                    NameIndex::search_many(&chunks, query, limit, |_| true, odd),
+                    visible.take(limit).collect::<Vec<_>>()
+                );
             }
+        }
+    }
+
+    /// 看得到的很少、排在很后面，或者差一个就满：结果和先筛再截断一样，每个条目至多问一次。
+    #[test]
+    fn search_many_with_sparse_visibility() {
+        let words = [
+            "Ab", "aB", "Abc", "aXb", "AaBb", "ab", "Zab", "bA", "ABBA", "a",
+        ];
+        let mut items: Vec<_> = (0..6000usize)
+            .map(|i| (SmolStr::new(format!("{}{}", words[i % 10], i % 37)), i))
+            .collect();
+        // 排在最前面的 127 个
+        items.extend((6000..6127).map(|i| (SmolStr::new("a"), i)));
+        let chunks: Vec<_> = items
+            .chunks(257)
+            .map(|chunk| NameIndex::build(chunk.to_vec()))
+            .collect();
+        let all = NameIndex::build(items);
+        type Visible = fn(usize) -> bool;
+        let cases: [(&str, Visible); 6] = [
+            ("none", |_| false),
+            ("1/50", |i| i % 50 == 7),
+            ("last", |i| i >= 5900),
+            ("first", |i| i < 40),
+            ("limit - 1 best", |i| i >= 6000),
+            ("all", |_| true),
+        ];
+        for query in ["a", "ab", "A", "b3", "AB"] {
+            let hits = all.search(query, usize::MAX);
+            for (label, visible) in cases {
+                for limit in [1, 2, 5, 64, 128, 1000, 7000] {
+                    let asked = std::cell::RefCell::new(vec![0; 6127]);
+                    let ask = |i: &usize| {
+                        asked.borrow_mut()[*i] += 1;
+                        visible(*i)
+                    };
+                    let got = NameIndex::search_many(&chunks, query, limit, |_| true, ask);
+                    let expected = hits.iter().filter(|(_, _, i)| visible(**i)).copied();
+                    let expected: Vec<_> = expected.take(limit).collect();
+                    assert_eq!(got, expected, "{query} {label} {limit}");
+                    let most = asked.borrow().iter().copied().max();
+                    assert!(most <= Some(1), "{query} {label} {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_folded_names_keep_filtering_and_stable_ranks() {
+        let names = [
+            "getValue", "GetValue", "getvalue", "getValue", "get", "List", "list", "LIST", "List",
+            "ΑΣ", "ασ", "ας", "ΑΣ", "Map", "map", "getValue", "İ", "i", "水Σ",
+        ];
+        let items: Vec<_> = names
+            .into_iter()
+            .cycle()
+            .take(1000)
+            .enumerate()
+            .map(|(i, name)| (SmolStr::new(name), i))
+            .collect();
+        let chunks: Vec<_> = items
+            .chunks(83)
+            .map(|chunk| NameIndex::build_grouped(chunk.to_vec()))
+            .collect();
+        let keep = |id: &usize| !id.is_multiple_of(3);
+        for query in [
+            "g", "get", "Get", "GV", "list", "List", "l", "σ", "Σ", "ΑΣ", "i", "İ", "z",
+        ] {
+            let mut expected: Vec<_> = items
+                .iter()
+                .filter(|(_, id)| keep(id))
+                .filter_map(|(name, id)| fuzzy_score(query, name).map(|score| (score, name, id)))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            });
+            for limit in [0, 1, 3, 17, 128, 1000] {
+                assert_eq!(
+                    NameIndex::search_many(&chunks, query, limit, keep, |_| true),
+                    expected[..limit.min(expected.len())],
+                    "query {query:?} limit {limit}"
+                );
+            }
+        }
+        for name in names.into_iter().chain(["missing", ""]) {
+            let actual: Vec<_> = chunks
+                .iter()
+                .flat_map(|index| index.exact(name))
+                .map(|(_, id)| *id)
+                .collect();
+            let expected: Vec<_> = items
+                .iter()
+                .filter(|(n, _)| n.as_str() == name)
+                .map(|(_, id)| *id)
+                .collect();
+            assert_eq!(actual, expected, "exact {name:?}");
+        }
+    }
+
+    #[test]
+    fn mostly_unique_index_preserves_rare_duplicate_entries() {
+        let mut items: Vec<_> = (0..256)
+            .map(|i| (SmolStr::new(format!("Type{i:03}")), i))
+            .collect();
+        items.extend([
+            (SmolStr::new("Type050"), 256),
+            (SmolStr::new("type050"), 257),
+        ]);
+        let index = NameIndex::build_grouped(items.clone());
+        assert_eq!(
+            index.exact("Type050").map(|(_, i)| *i).collect::<Vec<_>>(),
+            [50, 256]
+        );
+        assert_eq!(
+            index.exact("type050").map(|(_, i)| *i).collect::<Vec<_>>(),
+            [257]
+        );
+        for query in ["t", "T", "type", "Type050", "050", "foo"] {
+            let mut expected: Vec<_> = items
+                .iter()
+                .filter_map(|(name, i)| fuzzy_score(query, name).map(|score| (score, name, i)))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            });
+            assert_eq!(index.search(query, 33), expected[..33.min(expected.len())]);
         }
     }
 
@@ -1327,6 +1691,14 @@ mod tests {
                 assert_eq!(actual, expected, "query {query:?}, limit {limit}");
             }
         }
+    }
+
+    #[test]
+    fn name_index_has_no_spare_capacity() {
+        let items = (0..100).map(|i| (SmolStr::new(format!("Name{i}")), i));
+        let index = NameIndex::build(items.collect());
+        assert_eq!(index.entries.capacity(), index.entries.len());
+        assert_eq!(index.lowercased.capacity(), index.lowercased.len());
     }
 
     #[test]

@@ -349,8 +349,26 @@ impl Drop for Server<'_> {
 
 impl Server<'_> {
     fn start<'a>(ws: &'a Workspace, roots: &[&str]) -> Server<'a> {
-        let mut process = ws
-            .command()
+        Server::start_with(ws, ws.command(), roots)
+    }
+
+    /// A window of the shared daemon of `ws`.
+    fn start_shared<'a>(ws: &'a Workspace, roots: &[&str]) -> Server<'a> {
+        use std::os::unix::fs::PermissionsExt;
+        // The daemon refuses a directory others can read
+        let dir = ws.dir.join("daemon");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = ws.command();
+        command
+            .arg("--shared")
+            .env("JAVA_ANALYZER_SOCKET", dir.join("ja.sock"))
+            .env("JAVA_ANALYZER_IDLE_TIMEOUT_MS", "500");
+        Server::start_with(ws, command, roots)
+    }
+
+    fn start_with<'a>(ws: &'a Workspace, mut command: Command, roots: &[&str]) -> Server<'a> {
+        let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -712,6 +730,24 @@ fn searches_cover_every_root() {
         strings.dedup();
         assert_eq!(strings.len(), 3, "{strings:?}");
     }
+}
+
+/// A window of the shared daemon lists the classes of the JDK of its own projects: those of another
+/// window's JDK would take places in the list.
+#[test]
+fn windows_list_the_classes_of_their_own_jdk() {
+    let ws = workspace("windows");
+    ws.root("r9", 9, &[], "class r9 {}\n");
+    ws.root("r19", 19, &[], "class r19 {}\n");
+    let mut old = Server::start_shared(&ws, &["r9"]);
+    let mut new = Server::start_shared(&ws, &["r19"]);
+    let mut listed = |query: &str| {
+        [&mut old, &mut new]
+            .map(|window| names(&window.request("workspace/symbol", json!({"query": query}))))
+    };
+    assert_eq!(listed("Gone"), [vec!["Gone"], vec![]]);
+    assert_eq!(listed("Fresh"), [vec![], vec!["Fresh"]]);
+    assert_eq!(listed("Worker"), [["Worker"], ["Worker"]]);
 }
 
 /// `Worker` is a `Marker` only in the Java 19 JDK: the `Worker`s of the other roots are not.

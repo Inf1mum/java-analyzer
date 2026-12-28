@@ -10,7 +10,7 @@ use ide_db::{record_executions, QueryExecutions, RootDatabase};
 use ide_diagnostics::{DiagnosticCode, DiagnosticsConfig};
 use test_fixture::{fixture, split_fixture, Fixture, MINICORE};
 
-use crate::{highlight, AnalysisHost, Change, FileChange, FileId, FileKind};
+use crate::{highlight, AnalysisHost, Change, FileChange, FileId, FileKind, WindowScope};
 
 const MAIN: &str = r#"
 //- /p/Main.java
@@ -103,6 +103,45 @@ fn diagnostics_of(db: &RootDatabase, file: SourceFile) -> (Vec<String>, QueryExe
         .map(|d| format!("{:?} {}", d.code, &text[d.range]))
         .collect();
     (rendered, executions)
+}
+
+/// 窗口的范围：内容一样的共用一个，变了沿用原来的，空出来的给后来的窗口。改范围不让推断和诊断
+/// 重新执行。
+#[test]
+fn window_scopes_are_reused_and_do_not_invalidate() {
+    let fx = fixture(MAIN);
+    let main = source(&fx, "/p/Main.java");
+    let mut host = AnalysisHost::new();
+    host.db = fx.db;
+    let window = |window: u64, modules: &[u32]| {
+        let project = base_db::WindowProject {
+            modules: modules.iter().copied().map(base_db::ModuleId).collect(),
+            ..Default::default()
+        };
+        (window, Arc::new(project), base_db::WindowFiles::default())
+    };
+    host.set_windows(vec![window(1, &[0]), window(2, &[0]), window(3, &[1])]);
+    let shared = host.window_scope(1);
+    let third = host.window_scope(3);
+    assert_eq!(host.window_scope(2), shared);
+    assert_ne!(third, shared);
+    let (before, _) = diagnostics_of(&host.db, main);
+
+    host.set_windows(vec![window(1, &[0, 1]), window(2, &[0]), window(3, &[2])]);
+    assert_eq!(host.window_scope(2), shared);
+    assert_eq!(host.window_scope(3), third);
+    let first = host.window_scope(1);
+    assert!(first != shared && first != third);
+    let (after, executions) = diagnostics_of(&host.db, main);
+    assert_eq!(after, before);
+    for query in ["infer_tracked", "body_basic", "body_full"] {
+        assert_eq!(executions.count(query), 0, "{executions:?}");
+    }
+
+    host.set_windows(vec![window(1, &[0, 1]), window(2, &[0])]);
+    assert_eq!(host.window_scope(3), crate::WindowScope::Nothing);
+    host.set_windows(vec![window(1, &[0, 1]), window(2, &[0]), window(4, &[3])]);
+    assert_eq!(host.window_scope(4), third);
 }
 
 /// 预热时对全部文件算条目树，不经过 `parse` 查询：语法树用完即丢，不会留到下一个 revision。
@@ -611,7 +650,9 @@ public class Dup {
         hir::Definition::Field(field) => hir::class_source_file(&fx.db, field.class),
         _ => None,
     };
-    let search = |query: &str| ide_db::symbol_index::search_symbols(&fx.db, query, 10, false);
+    let search = |query: &str| {
+        ide_db::symbol_index::search_symbols(&fx.db, crate::WindowScope::All, query, 10, false)
+    };
 
     let classes: Vec<_> = search("Dup")
         .iter()
@@ -732,7 +773,7 @@ fn replacing_libraries_keeps_the_source_symbols() {
     let mut fx = fixture(MAIN);
     let symbols = |db: &RootDatabase| {
         record_executions(db, || {
-            ide_db::symbol_index::search_symbols(db, "Main", 10, false)
+            ide_db::symbol_index::search_symbols(db, crate::WindowScope::All, "Main", 10, false)
         })
         .1
     };
@@ -780,7 +821,9 @@ fn opening_a_file_takes_the_first_edit_cost() {
     let (main, other) = (FileId(0), FileId(1));
     let config = DiagnosticsConfig::default();
     for file in [main, other] {
-        host.analysis().diagnostics(file, &config).unwrap();
+        host.analysis(crate::WindowScope::All)
+            .diagnostics(file, &config)
+            .unwrap();
     }
 
     // 打开：文本不变。耐久度下降引起的重算在这里做掉（类索引重建）
@@ -789,7 +832,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         ..Change::default()
     });
     let (_, executed, _) = host
-        .analysis()
+        .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
     assert!(
         executed.count("source_class_index_tracked") > 0,
@@ -797,13 +840,13 @@ fn opening_a_file_takes_the_first_edit_cost() {
     );
     // 内容没变，别的文件的方法体不跟着重新推断
     let (_, executed, _) = host
-        .analysis()
+        .analysis(WindowScope::All)
         .record_query_events(|a| a.diagnostics(other, &config));
     assert_eq!(executed.count("infer_tracked"), 0, "{executed:?}");
 
     // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类索引不重建
     let edited: Arc<str> = Arc::from(
-        host.analysis()
+        host.analysis(crate::WindowScope::All)
             .file_text(main)
             .unwrap()
             .unwrap()
@@ -818,7 +861,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         ..Change::default()
     });
     let (_, executed, _) = host
-        .analysis()
+        .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
     assert_eq!(executed.count("infer_tracked"), 1, "{executed:?}");
     assert_eq!(
@@ -833,7 +876,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         ..Change::default()
     });
     let (_, executed, validated) = host
-        .analysis()
+        .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
     assert_eq!(validated.0.values().sum::<usize>(), 0, "{validated:?}");
@@ -1043,6 +1086,7 @@ class Other {
         ide_db::symbol_index::search_static_members(
             db,
             hir::Platform::of_workspace(db),
+            crate::WindowScope::All,
             "helper",
             20,
         )
@@ -1284,7 +1328,9 @@ class F{i} {{}}
         class_paths: Some(old.clone()),
         ..Change::default()
     });
-    host.analysis().prime_caches().unwrap();
+    host.analysis(crate::WindowScope::All)
+        .prime_caches()
+        .unwrap();
 
     // 重新导入：新的类路径，预热算出新一代结果，旧的那一代还留在 salsa 里
     host.apply_change(Change {
@@ -1293,12 +1339,18 @@ class F{i} {{}}
         ))),
         ..Change::default()
     });
-    host.analysis().prime_caches().unwrap();
+    host.analysis(crate::WindowScope::All)
+        .prime_caches()
+        .unwrap();
     let config = DiagnosticsConfig::default();
     let all: Vec<FileId> = (0..302).map(FileId).collect();
     for &file in &all {
-        host.analysis().diagnostics(file, &config).unwrap();
-        host.analysis().file_structure(file).unwrap();
+        host.analysis(crate::WindowScope::All)
+            .diagnostics(file, &config)
+            .unwrap();
+        host.analysis(crate::WindowScope::All)
+            .file_structure(file)
+            .unwrap();
     }
     // 查询结果里留着的是平台的类路径（`SymbolIndex` 等），不是外面的 `ClassPaths`
     let old = {
@@ -1308,19 +1360,21 @@ class F{i} {{}}
     };
     assert!(old.upgrade().is_some());
 
-    let snapshot = host.analysis();
+    let snapshot = host.analysis(crate::WindowScope::All);
     assert!(!host.release_replaced_results());
     assert!(old.upgrade().is_some());
     drop(snapshot);
 
     assert!(host.release_replaced_results());
     assert!(old.upgrade().is_none());
-    let (_, executed, _) = host.analysis().record_query_events(|a| {
-        for &file in &all {
-            a.diagnostics(file, &config).unwrap();
-            a.file_structure(file).unwrap();
-        }
-    });
+    let (_, executed, _) = host
+        .analysis(crate::WindowScope::All)
+        .record_query_events(|a| {
+            for &file in &all {
+                a.diagnostics(file, &config).unwrap();
+                a.file_structure(file).unwrap();
+            }
+        });
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
 }
 
@@ -1351,19 +1405,20 @@ fn parallel_source_warmup_preserves_symbol_order_and_observes_edits() {
     let sequential = host();
     let mut parallel = host();
     for (host, workers) in [(&sequential, 1), (&parallel, 3)] {
-        let analysis = host.analysis();
+        let analysis = host.analysis(crate::WindowScope::All);
         analysis
             .with_db(|db| {
                 let files = base_db::workspace(db).files(db).workspace_files();
                 super::warm_source_declarations(db, &files, workers);
-                let (_, executions) =
-                    record_executions(db, || ide_db::symbol_index::source_symbol_index(db));
+                let (_, executions) = record_executions(db, || {
+                    ide_db::symbol_index::source_symbol_index(db, crate::WindowScope::All)
+                });
                 assert_eq!(executions.count("item_tree_and_map"), 0, "{executions:?}");
             })
             .unwrap();
     }
     let query = |host: &AnalysisHost, name: &str| {
-        host.analysis()
+        host.analysis(crate::WindowScope::All)
             .workspace_symbols(name, 600)
             .unwrap()
             .into_iter()
@@ -1424,13 +1479,17 @@ fn class_paths_of_removed_platforms_are_released() {
         class_paths: Some(two),
         ..Change::default()
     });
-    host.analysis().prime_caches().unwrap();
+    host.analysis(crate::WindowScope::All)
+        .prime_caches()
+        .unwrap();
     assert!(removed.upgrade().is_some());
     host.apply_change(Change {
         class_paths: Some(class_paths(Vec::new())),
         ..Change::default()
     });
-    host.analysis().prime_caches().unwrap();
+    host.analysis(crate::WindowScope::All)
+        .prime_caches()
+        .unwrap();
     assert!(host.release_replaced_results());
     assert!(removed.upgrade().is_none());
 }
@@ -1544,7 +1603,7 @@ fn set_file(host: &mut AnalysisHost, file: u32, path: &str, text: &str) {
 fn executions_of_diagnostics(host: &AnalysisHost, file: u32) -> QueryExecutions {
     let config = DiagnosticsConfig::default();
     let (_, executed, _) = host
-        .analysis()
+        .analysis(WindowScope::All)
         .record_query_events(|a| a.diagnostics(FileId(file), &config).unwrap());
     executed
 }
@@ -1598,7 +1657,7 @@ fn classes_in_an_inheritance_cycle_can_be_removed() {
     ]);
     let count = |host: &AnalysisHost| {
         let config = DiagnosticsConfig::default();
-        host.analysis()
+        host.analysis(WindowScope::All)
             .diagnostics(FileId(0), &config)
             .unwrap()
             .len()
@@ -1717,10 +1776,10 @@ fn duplicate_classes_take_over() {
     let errors = |host: &AnalysisHost| {
         for file in 1..=2 {
             let _ = host
-                .analysis()
+                .analysis(WindowScope::All)
                 .diagnostics(FileId(file), &DiagnosticsConfig::default());
         }
-        host.analysis()
+        host.analysis(WindowScope::All)
             .diagnostics(FileId(0), &DiagnosticsConfig::default())
             .unwrap()
             .len()
@@ -1844,4 +1903,45 @@ fn unused_class_names_are_not_interned() {
         assert_eq!(names.get(&format!("gen/Gen{round}")), None);
         assert_eq!(names.get(&format!("p/Outer$G{round}")), None);
     }
+}
+
+/// 别处增减一个类：Bean 和注入点只重新解析名字，不重新解析没有变过的文件。
+#[test]
+fn new_class_does_not_reparse_bean_files() {
+    let mut text = String::from(
+        "//- /p/Plain.java\npackage p;\nclass Plain {}\n\
+         //- /p/Annotations.java\npackage p;\n@interface Service {}\n@interface Bean {}\n@interface Autowired {}\n",
+    );
+    // 多于 `parse` 保留的语法树份数，不然旧的树还在，看不出要不要重新解析
+    for i in 0..300 {
+        text.push_str(&format!(
+            "//- /p/S{i}.java\npackage p;\n@Service class S{i} {{ @Autowired T{i} t; @Bean T{i} make() {{ return null; }} }}\nclass T{i} {{}}\n"
+        ));
+    }
+    let mut fx = fixture(&text);
+    let plain = source(&fx, "/p/Plain.java");
+    let first = source(&fx, "/p/S0.java");
+    let before = crate::beans::bean_markers(&fx.db, first);
+    assert!(!before.is_empty());
+
+    replace(
+        &mut fx.db,
+        plain,
+        "class Plain {}",
+        "class Plain {}\nclass Fresh {}",
+    );
+    let (after, executions) =
+        record_executions(&fx.db, || crate::beans::bean_markers(&fx.db, first));
+    assert_eq!(after, before);
+    assert!(executions.count("file_beans") >= 300, "{executions:?}");
+    assert!(executions.count("parse") <= 1, "{executions:?}");
+    assert!(executions.count("file_bean_syntax") <= 1, "{executions:?}");
+    assert!(executions.count("file_point_syntax") <= 1, "{executions:?}");
+
+    // 新增的类正好是缺的那个类型：结果要跟着变
+    replace(&mut fx.db, first, "class T0 {}", "");
+    assert_ne!(crate::beans::bean_markers(&fx.db, first), before);
+    replace(&mut fx.db, plain, "class Fresh {}", "class T0 {}");
+    let moved = crate::beans::bean_markers(&fx.db, first);
+    assert_eq!(moved.len(), before.len());
 }

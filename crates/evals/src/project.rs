@@ -119,7 +119,7 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
     ));
     let mut host = AnalysisHost::new();
     host.apply_change(change);
-    let analysis = host.analysis();
+    let analysis = host.analysis(ide::WindowScope::All);
 
     let config = DiagnosticsConfig::default();
     let mut errors: Vec<(String, &'static str)> = (0..files.len())

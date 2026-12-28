@@ -1,6 +1,6 @@
 //! 跳转：定义、声明、类型定义、实现，以及工作区符号搜索。
 
-use base_db::{workspace, Db, SourceFile};
+use base_db::{workspace, Db, SourceFile, WindowScope};
 use hir::{
     all_supers, class_data, field_ty, method_sig, ClassId, Definition, MethodId, Semantics, Ty,
 };
@@ -769,17 +769,18 @@ pub(crate) fn goto_implementation(
 
 pub(crate) fn workspace_symbols(
     db: &dyn Db,
+    scope: WindowScope,
     query: &str,
     limit: usize,
     mut library_limit: usize,
 ) -> Vec<NavigationTarget> {
     // 带 `/` 的查询是在找 Web 端点（`/api/users`、`GET /orders`）
     if query.contains('/') {
-        return crate::endpoints::search(db, query, limit);
+        return crate::endpoints::search(db, scope, query, limit);
     }
     // 查询非空时也搜依赖库和 JDK 里的公开类型（排在同等匹配的工作区符号之后）；
     // 它们的位置要由宿主物化源码或桩代码才知道，宿主只物化排在前面的一部分
-    search_symbols(db, query, limit, !query.is_empty())
+    search_symbols(db, scope, query, limit, !query.is_empty())
         .into_iter()
         .filter_map(|symbol| {
             // to_nav 会读取 class 文件并解析签名。用完库位置预算后，只处理有源码的类。

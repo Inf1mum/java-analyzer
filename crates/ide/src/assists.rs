@@ -3,7 +3,7 @@
 //! 每个操作是一个函数：看光标 / 选区处的语法和语义，适用时返回一个带完整修改的 [`Assist`]。
 //! 操作都很便宜（只看当前文件），所以直接算出修改，不做延迟解析。
 
-use base_db::{Db, FileKind, SourceFile};
+use base_db::{Db, FileKind, SourceFile, WindowScope};
 use hir::{
     all_methods, class_data, is_accessible, this_ty, ClassId, ClassKind, ClassOrigin, Definition,
     GenericOwner, Modifiers, Semantics, Ty, TypeParamId, Visibility,
@@ -78,6 +78,8 @@ struct AssistCtx<'a> {
     text: &'a str,
     root: SyntaxNode,
     range: TextRange,
+    /// 请求的窗口看得到的范围：按名字找没有 import 的类时用
+    window: WindowScope,
 }
 
 impl AssistCtx<'_> {
@@ -301,14 +303,14 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     });
 
     let platform = hir::Platform::of_file(ctx.db, ctx.file);
-    let source = source_type_index(ctx.db, platform);
+    let source = source_type_index(ctx.db, platform, ctx.window);
     let binary = binary_class_index(ctx.db, platform);
     // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
     // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
     let mut candidates: Vec<(String, Option<ClassId>)> = source
         .exact(&name)
         .into_iter()
-        .chain(binary.exact(ctx.db, &name))
+        .chain(binary.exact(ctx.db, ctx.window, &name))
         .filter_map(|entry| {
             let Definition::Class(class) = &entry.def else {
                 return None;
@@ -1646,7 +1648,7 @@ fn add_override(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
 }
 
-pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
+pub(crate) fn assists(db: &dyn Db, range: FileRange, window: WindowScope) -> Vec<Assist> {
     let Some(file) = base_db::source_file(db, range.file_id) else {
         return Vec::new();
     };
@@ -1663,6 +1665,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
         text,
         root,
         range: range.range,
+        window,
     };
     let mut out = Vec::new();
     // 每个代码操作单独计时（`JA_DIAG_TIMING`），找慢的操作用
