@@ -91,6 +91,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide-db/editorconfig.rs::editorconfig_files",
             "ide-db/editorconfig.rs::java_editorconfig_tracked",
             "ide/assists/package_mismatch.rs::move_file_to_package",
+            "ide/assists/package_mismatch.rs::preserves_module_packages",
             "ide/beans.rs::module_visibility",
             // Only checks alternative source roots that contain the injection file.
             "ide/beans/profiles.rs::application_profiles",

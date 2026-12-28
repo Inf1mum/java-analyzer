@@ -1709,6 +1709,267 @@ class Wrong {}
     assert_eq!(text, "class Wrong {}\n");
 }
 
+fn package_mismatch_actions(
+    fx: &Fixture,
+    window: crate::WindowScope,
+) -> Vec<crate::assists::Assist> {
+    let (_, file_id, offset) = fx.position();
+    crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+        window,
+    )
+}
+
+#[test]
+fn assist_package_mismatch_updates_all_affected_source_files() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Moved.java
+package ol$0d;
+public class Moved { public static int n() { return Helper.value(); } }
+//- /app/src/main/java/old/Helper.java
+package old;
+public class Helper { public static int value() { return 7; } }
+//- /app/src/main/java/old/Same.java
+package old;
+public class Same { public static int n() { return Moved.n(); } }
+//- /app/src/main/java/client/Explicit.java
+package client;
+import old.Moved;
+class Explicit { int n() { return Moved.n(); } }
+//- /app/src/main/java/client/Wildcard.java
+package client;
+import old.*;
+class Wildcard { int n() { return Moved.n(); } }
+//- /app/src/main/java/client/Static.java
+package client;
+import static old.Moved.n;
+class Static { int call() { return n(); } }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+    let fix = actions.iter().find(|a| a.id == "change_package").unwrap();
+    assert!(fix.change.file_renames.is_empty());
+    assert!(fix.change.file_creates.is_empty());
+    let edited = apply_change(&fx, &fix.change);
+    let get = |name: &str| {
+        edited
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{name} missing from edits: {edited:?}"))
+    };
+    assert!(get("Moved.java").contains("package newpkg;"));
+    assert!(get("Moved.java").contains("import old.Helper;"));
+    assert!(get("Same.java").contains("import newpkg.Moved;"));
+    assert!(get("Explicit.java").contains("import newpkg.Moved;"));
+    assert!(get("Wildcard.java").contains("import newpkg.Moved;"));
+    assert!(get("Wildcard.java").contains("import old.*;"));
+    assert!(get("Static.java").contains("import static newpkg.Moved.n;"));
+    assert!(actions.iter().any(|a| a.id == "move_to_package"));
+}
+
+#[test]
+fn assist_package_mismatch_removes_wildcards_when_old_package_vanishes() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Moved.java
+package old.de$0ep;
+import old.deep.*;
+public class Moved { public static int n() { return 7; } }
+//- /app/src/main/java/client/Used.java
+package client;
+import old.deep.*;
+class Used { int n() { return Moved.n(); } }
+//- /app/src/main/java/client/Unused.java
+package client;
+import old.deep.*;
+class Unused {}
+//- /app/src/main/java/client/StaticWildcard.java
+package client;
+import static old.deep.Moved.*;
+class StaticWildcard { int call() { return n(); } }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+    let fix = actions.iter().find(|a| a.id == "change_package").unwrap();
+    let edited = apply_change(&fx, &fix.change);
+    let get = |name: &str| {
+        edited
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{name} missing from edits: {edited:?}"))
+    };
+    assert!(!get("Moved.java").contains("import old.deep.*;"));
+    assert!(!get("Used.java").contains("import old.deep.*;"));
+    assert!(get("Used.java").contains("import newpkg.Moved;"));
+    assert!(!get("Unused.java").contains("import old.deep.*;"));
+    assert!(get("StaticWildcard.java").contains("import static newpkg.Moved.*;"));
+}
+
+#[test]
+fn assist_package_mismatch_removes_declaration_and_adds_needed_import() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/Moved.java
+package ol$0d;
+class Moved { int n() { return Helper.value(); } }
+//- /app/src/main/java/old/Helper.java
+package old;
+public class Helper { public static int value() { return 7; } }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actual = assist(&fx, "change_package").unwrap();
+    assert!(!actual.contains("package old;"), "{actual}");
+    assert!(actual.contains("import old.Helper;"), "{actual}");
+}
+
+#[test]
+fn assist_package_mismatch_withholds_unsafe_declaration_edit_but_keeps_file_move() {
+    for (moved, other) in [
+        (
+            "public class Moved {}",
+            "//- /app/src/main/java/client/Use.java
+package client; class Use { old.Moved m; }",
+        ),
+        (
+            "public class Moved { int n() { return Helper.value(); } }",
+            "//- /app/src/main/java/old/Helper.java
+package old; class Helper { static int value() { return 7; } }",
+        ),
+        (
+            "public class Moved {}",
+            "//- /app/src/main/java/newpkg/Other.java
+package newpkg; class Moved {}",
+        ),
+    ] {
+        let mut fx = fixture(&format!(
+            "//- /app/src/main/java/newpkg/Moved.java
+package ol$0d;
+{moved}
+{other}
+"
+        ));
+        assign_source_roots(
+            &mut fx,
+            &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+        );
+        let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+        assert!(
+            !actions.iter().any(|a| a.id == "change_package"),
+            "{other}: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| a.id == "move_to_package"),
+            "{other}: {actions:?}"
+        );
+    }
+}
+
+#[test]
+fn assist_package_mismatch_refuses_to_empty_exported_or_opened_module_packages() {
+    for directive in ["exports old;", "opens old;"] {
+        for surviving in [false, true] {
+            let other = if surviving {
+                "//- /app/src/main/java/old/Helper.java\npackage old; class Helper {}\n"
+            } else {
+                ""
+            };
+            let mut fx = fixture(&format!(
+                "//- /app/src/main/java/module-info.java\nmodule app {{ {directive} }}\n                 //- /app/src/main/java/newpkg/Moved.java\npackage ol$0d; public class Moved {{}}\n{other}"
+            ));
+            assign_source_roots(
+                &mut fx,
+                &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+            );
+            let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+            assert_eq!(
+                actions.iter().any(|a| a.id == "change_package"),
+                surviving,
+                "{directive}, surviving={surviving}: {actions:?}"
+            );
+            assert!(actions.iter().any(|a| a.id == "move_to_package"));
+        }
+    }
+}
+
+#[test]
+fn assist_package_mismatch_refuses_unnamed_package_in_named_module() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/module-info.java
+module app {}
+//- /app/src/main/java/Moved.java
+package ol$0d;
+public class Moved {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+    assert!(
+        !actions.iter().any(|a| a.id == "change_package"),
+        "{actions:?}"
+    );
+    assert!(actions.iter().any(|a| a.id == "move_to_package"));
+}
+
+#[test]
+fn assist_package_mismatch_only_edits_the_request_window() {
+    use base_db::{ScopeContents, WindowFiles, WindowProject};
+    use std::sync::Arc;
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Moved.java
+package ol$0d;
+public class Moved {}
+//- /app/src/main/java/old/User.java
+package old;
+class User { Moved value; }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, _) = fx.position();
+    let scope = ScopeContents::builder(
+        Arc::new(WindowProject::default()),
+        Arc::new(WindowFiles {
+            open: [file_id].into_iter().collect(),
+            ..WindowFiles::default()
+        }),
+    )
+    .new(&fx.db);
+    let actions = package_mismatch_actions(&fx, crate::WindowScope::Window(scope));
+    let action = actions.iter().find(|a| a.id == "change_package").unwrap();
+    let edited: Vec<_> = action.change.edits.iter().map(|(file, _)| *file).collect();
+    assert_eq!(edited, [file_id]);
+    assert!(
+        actions.iter().any(|a| a.id == "move_to_package"),
+        "{actions:?}"
+    );
+}
+
 #[test]
 fn assist_package_mismatch_moves_file_to_declared_package() {
     let mut fx = fixture(
