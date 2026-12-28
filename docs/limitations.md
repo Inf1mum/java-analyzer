@@ -128,8 +128,14 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   references) stay unchanged. The move is offered only when the client supports `RenameFile`
   resource operations and the target directory has no file of the same name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
-  reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
-  ignored. YAML supports block syntax and single-line flow mappings with scalar values and nested
+  reported); `@Profile` / `@Conditional…` and XML / programmatic beans are ignored. Source-defined
+  runtime custom annotations directly marked with Spring's `@Qualifier` can narrow injection by
+  exact annotation identity, marker or supported literal String/boolean/decimal-int attributes and
+  defaults, including factory methods and declared source return types. Multiple custom qualifiers
+  are intersected before candidate/primary selection. Unknown values, inherited custom qualifiers,
+  fixed or indirect meta-qualifiers, `@AliasFor`, and non-source qualifier metadata are not guessed;
+  broader Spring qualifier semantics remain incomplete.
+  YAML supports block syntax and single-line flow mappings with scalar values and nested
   maps for key navigation and diagnostics. Scalar values use simple decoding, not general YAML
   type coercion. Anchors, flow sequences, multi-line flow collections and completion inside flow
   mappings are not supported. Direct scalar keys below concrete source-backed `List<Pojo>` /
