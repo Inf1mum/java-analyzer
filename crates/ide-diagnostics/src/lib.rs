@@ -4238,6 +4238,40 @@ module java.base {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn local_type_redeclarations_respect_lexical_scope() {
+        let diags = check(
+            r#"
+class Main {
+    void same() { class L {} class L {} }
+    void nested() { class N {} { record N(int x) {} } }
+    void lambda() { class B {} Runnable r = () -> { enum B {} }; }
+    void colon(int i) { switch(i) { case 0: class C {} class C {} break; default: break; } }
+    void colonNested(int i) { switch(i) { case 0: class D {} { class D {} } break; default: break; } }
+    void arrow(int i) { switch(i) { case 0 -> { class E {} class E {} } default -> {} } }
+    void tryBlock() { class F {} try { class F {} } finally {} }
+    void sibling() { { class L {} } { class L {} } }
+    void after() { { class L {} } class L {} }
+    void lambdaSibling() { Runnable a = () -> { class L {} }; Runnable b = () -> { class L {} }; }
+    void boundary() { class L {} class Other { class L {} void f() { class L {} } } }
+    void anonymous() { class L {} Object o = new Object() { class L {} void f() { class L {} } }; }
+    void separateCases(int i) { switch(i) { case 0: class L {} break; default: class L {} } }
+    void caseScope(int i) { switch(i) { case 0: class L {} break; default: { class L {} } } class L {} }
+    void arrowSeparate(int i) { switch(i) { case 0 -> { class L {} } default -> { class L {} } } }
+    <T> void typeParameter() { class T {} }
+    { class L {} }
+    { class L {} }
+}
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["L", "N", "B", "C", "D", "E", "F"], "{diags:?}");
+    }
+
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
     /// 枚举常量的类体各是一个作用域，和外层同名不算。
     #[test]
