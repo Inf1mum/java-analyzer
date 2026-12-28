@@ -14772,6 +14772,177 @@ class Outer {
         assert_eq!(found, ["this"], "{diags:?}");
     }
 
+    #[test]
+    fn constructor_prologue_implicit_inner_instantiation() {
+        let diags = check(
+            r#"
+class Base { Base(Object x) {} class ParentInner {} }
+
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Inner()); }
+    Main(int x) { this(new Inner()); }
+    Main(Object x) { super(x); }
+    Main(long x) { Object o = new Inner(); super(o); }
+    Main(Main other) { super(other.new Inner()); }
+    Main(boolean x) { super(new Nested()); }
+    Main(double x) { super((java.util.function.Supplier<Inner>) () -> new Inner()); }
+    Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
+    Main(byte x) { super(null); Object o = new Inner(); }
+    Main(short x) { class Inner {} Object o = new Inner(); super(o); }
+    Main(float x) { Object o = new ParentInner(); super(o); }
+    Main(String x) { Object o = new ParentInner() {}; super(o); }
+}
+
+class Outer {
+    class Other {}
+    class Child extends Base {
+        Child() { super(new Other()); }
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Inner",
+                "Inner",
+                "Inner",
+                "Inner",
+                "ParentInner",
+                "ParentInner"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn constructor_arguments_implicit_inner_instantiation_java21() {
+        let source = r#"
+class Base { Base(Object x) {} }
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Inner()); }
+    Main(int x) { this(new Inner()); }
+    Main(Object x) { super(x); }
+    Main(Main other) { super(other.new Inner()); }
+    Main(boolean x) { super(new Nested()); }
+    Main(double x) { super((java.util.function.Supplier<Inner>) () -> new Inner()); }
+    Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Inner", "Inner", "Inner"], "{diags:?}");
+    }
+
+    #[test]
+    fn constructor_arguments_inherited_and_anonymous_inner_classes() {
+        let source = r#"
+class Parent {
+    Parent(Object x) {}
+    class Inherited {}
+    static class Nested {}
+}
+
+class Child extends Parent {
+    class Own {}
+    Child() { super(new Inherited()); }
+    Child(int x) { super(new Parent.Inherited()); }
+    Child(long x) { super(new Inherited() {}); }
+    Child(double x) { super(new Own() {}); }
+    Child(Child other) { super(other.new Own() {}); }
+    Child(Parent other) { super(other.new Inherited() {}); }
+    Child(boolean x) { super(new Nested()); }
+}
+
+class Outer extends Parent {
+    Outer() { super(null); }
+    class Current extends Parent {
+        Current() { super(new Inherited()); }
+        Current(int x) { super(Outer.this.new Inherited()); }
+    }
+    class Different {
+        Different() { this(new Inherited()); }
+        Different(Object o) {}
+    }
+    class DifferentAnonymous extends Parent {
+        DifferentAnonymous() { super(Outer.this.new Inherited() {}); }
+    }
+}
+
+class SeparateOuter {
+    class Other {}
+    class Current extends Parent {
+        Current() { super(new Other() {}); }
+    }
+}
+class GenericBase<T> {
+    GenericBase(Object o) {}
+    class Inner<U> {}
+}
+class GenericChild extends GenericBase<String> {
+    GenericChild() { super(new Inner<Integer>() {}); }
+    GenericChild(int x) { super(new Inner<Integer>()); }
+    GenericChild(GenericBase<String> other) { super(other.new Inner<Integer>() {}); }
+}
+class Hides extends GenericBase<String> {
+    static class Inner<U> {}
+    Hides() { super(new Inner<Integer>()); }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Inherited",
+                "Parent.Inherited",
+                "Inherited",
+                "Own",
+                "Inherited",
+                "Inner<Integer>",
+                "Inner<Integer>"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn constructor_prologue_incomplete_inner_creation() {
+        let diags = check(
+            r#"
+class Base { Base(Object x) {} }
+class Main extends Base {
+    class Inner {}
+    Main() { super(new Inner( }
+    Main(int x) { super(new Unknown()); }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ConstructorPrologue),
+            "{diags:?}"
+        );
+    }
+
     /// #458：序言里的赋值参与 blank final 的重复赋值分析（`this(...)` 之后算可能已赋值）。
     #[test]
     fn blank_final_assignments_in_constructor_prologue() {

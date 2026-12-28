@@ -36,9 +36,14 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
   `Object o = this();`) is not; javac rejects those with a separate diagnostic.
 - **Constructor prologue rules** (statements before `super(...)` / `this(...)`, JDK 25) are checked
-  only when the explicit invocation is a direct statement of the constructor body. Nested class
-  bodies are skipped, an inner-class instantiation that implicitly captures `this` is not
-  reported, and `Outer.this` is accepted as an already constructed enclosing instance.
+  only when the explicit invocation is a direct statement of the constructor body. Simple
+  references to resolved outer instance members are checked even in nested class bodies, and
+  `Outer.this` is accepted as an already constructed enclosing instance. Unqualified creation
+  of a resolved non-static member class declared by the class under construction or one of
+  its supertypes is diagnosed, including anonymous creations with a resolved base-class
+  type and direct constructor arguments at older language levels. Implicit captures through
+  local classes, anonymous creations with a synthetic or unresolved inferred type, or
+  creations inside nested class bodies are not yet reported.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
   fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
   cover only parameters and return values. For library classes, the checker reads defaults from
