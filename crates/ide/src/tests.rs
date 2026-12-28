@@ -44,7 +44,7 @@ fn reference_lines(fx: &Fixture, needle: &str, include_declaration: bool) -> Vec
 
 /// 跳转到实现的目标（名字）。
 fn implementation_names(fx: &Fixture, needle: &str) -> Vec<String> {
-    navigation::goto_implementation(&fx.db, position_at(fx, needle))
+    navigation::goto_implementation(&fx.db, crate::WindowScope::All, position_at(fx, needle))
         .map(|result| {
             result
                 .info
@@ -93,7 +93,8 @@ class Main {
 }
 "#,
     );
-    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     let nav = &result.info[0];
     assert_eq!(nav.kind, SymbolKind::Method);
@@ -116,7 +117,8 @@ class Main {
 }
 "#,
     );
-    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     let nav = &result.info[0];
     assert_eq!(
         nav.file,
@@ -152,7 +154,8 @@ class Circle implements Shape { public double area() { return 1; } }
 class Square implements Shape { public double area() { return 2; } }
 "#,
     );
-    let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     let mut containers: Vec<_> = result
         .info
         .iter()
@@ -202,7 +205,7 @@ class Lists { java.util.List<String> run = new java.util.ArrayList<>(); }
 "#,
     );
     let (result, executions) = ide_db::record_executions(&fx.db, || {
-        navigation::goto_implementation(&fx.db, position(&fx)).unwrap()
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap()
     });
     assert_eq!(result.info.len(), 6, "{:?}", result.info);
     assert_eq!(
@@ -221,7 +224,8 @@ class UserService implements Service<String> {}
 class Caller { String run(Service<String> svc) { return svc.na$0me(); } }
 "#,
     );
-    let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     let nav = &result.info[0];
     assert_eq!(nav.container.as_deref(), Some("Service"));
@@ -238,7 +242,8 @@ class OtherService implements Service<String> { public String name() { return "o
 class Caller { String run(Service<String> svc) { return svc.na$0me(); } }
 "#,
     );
-    let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     assert_eq!(result.info[0].container.as_deref(), Some("OtherService"));
 }
@@ -258,7 +263,9 @@ fn goto_implementation_of_methods_that_cannot_be_overridden() {
         ),
     ] {
         let fx = fixture(source);
-        let result = navigation::goto_implementation(&fx.db, position(&fx)).unwrap();
+        let result =
+            navigation::goto_implementation(&fx.db, crate::WindowScope::All, position(&fx))
+                .unwrap();
         assert_eq!(result.info.len(), expected, "{source}");
     }
 }
@@ -541,7 +548,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "static int add(int a, int b)");
     assert_eq!(result.info.container.as_deref(), Some("Main"));
     let docs = result.info.docs.as_deref().unwrap();
@@ -567,7 +574,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     let docs = result.info.docs.as_deref().unwrap();
     assert!(
         docs.starts_with("Adds two numbers, see `Math.addExact(int, int)`."),
@@ -606,7 +613,7 @@ class Main { Bo$0x<String, Integer> box; }
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         let docs = result.info.docs.as_deref().unwrap();
         assert!(docs.contains(expected), "{docs}");
     }
@@ -625,7 +632,7 @@ class Circle implements Shape {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(
         result.info.docs.as_deref(),
         Some("指定者：Shape 中的 area\n\nThe area."),
@@ -642,7 +649,7 @@ class Sub extends Base {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(
         result.info.docs.as_deref(),
         Some("覆写：Base 中的 run\n\nRuns the job."),
@@ -655,7 +662,7 @@ class Sub extends Base {
 fn hover_fills_main_description_from_overridden_method() {
     let docs = |text: &str| {
         let fx = fixture(text);
-        hover::hover(&fx.db, position(&fx))
+        hover::hover(&fx.db, crate::WindowScope::All, position(&fx))
             .unwrap()
             .info
             .docs
@@ -776,7 +783,7 @@ fn hover_lists_annotations_on_the_declaration() {
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.signature, expected, "{source}");
     }
 }
@@ -793,7 +800,7 @@ class HoverRounding {
 "#,
     );
     for (name, expected) in [("FIRST", "false"), ("SECOND", "false"), ("CONTROL", "true")] {
-        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, name)).unwrap();
         assert_eq!(
             result.info.signature,
             format!("static final boolean {name} = {expected}")
@@ -824,7 +831,7 @@ fn hover_shows_enum_constant_arguments_and_ordinal() {
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.signature, expected, "{source}");
     }
 }
@@ -844,7 +851,7 @@ fn hover_shows_annotation_element_default_value() {
     ];
     for (source, expected) in cases {
         let fx = fixture(source);
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.signature, expected, "{source}");
     }
 }
@@ -867,7 +874,7 @@ class FloatStringsHover {
         ("DOUBLE_TEXT", r#"= "4.9E-324""#),
         ("NORMAL_TEXT", r#"= "1.0E7:1.5""#),
     ] {
-        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, name)).unwrap();
         assert!(
             result.info.signature.ends_with(expected),
             "{}",
@@ -893,7 +900,7 @@ fn hover_shows_field_docs_without_initializer() {
         let fx = fixture(&format!(
             "class Main {{\n    /** Docs. */ {field}\n    Main() {{ count = 1; }}\n    void f() {{ Object o = {use_site}; }}\n}}\n"
         ));
-        let result = hover::hover(&fx.db, position(&fx)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(
             result.info.docs.as_deref(),
             Some("Docs."),
@@ -922,7 +929,7 @@ package com.example;
 class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
 "#,
     );
-    let before = hover::hover(&fx.db, position(&fx)).unwrap();
+    let before = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(before.info.docs, None, "不属于模块的文件没有这一行");
 
     let ws = workspace(&fx.db);
@@ -976,13 +983,14 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
     ws.set_project(&mut fx.db).to(Arc::new(project));
 
     // 枚举常量没有自己的文档：这一行就是文档
-    let constant = hover::hover(&fx.db, position(&fx)).unwrap();
+    let constant = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(constant.info.docs.as_deref(), Some("模块：`common`"));
     // 类型有文档：接在后面，中间一条分隔线
     let main = fx.file_by_path("/app/src/com/example/Main.java");
     let offset = main.source.text(&fx.db).find("OperationType t").unwrap() as u32;
     let ty = hover::hover(
         &fx.db,
+        crate::WindowScope::All,
         crate::FilePosition {
             file_id: main.file_id,
             offset: offset.into(),
@@ -1015,7 +1023,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "Box(String t)");
 }
 
@@ -1033,7 +1041,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "Box(String t)");
 }
 
@@ -1049,7 +1057,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "static String id(String t)");
 }
 
@@ -1091,7 +1099,7 @@ class Sub extends Base<String> {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "Inner(Integer u)");
 }
 
@@ -1156,10 +1164,15 @@ class Dot extends Circle {}
         .collect();
     assert!(supers.contains(&"Shape".to_owned()), "{supers:?}");
     assert!(supers.contains(&"Object".to_owned()), "{supers:?}");
-    let subs: Vec<_> = hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-        .into_iter()
-        .map(|n| n.name.to_string())
-        .collect();
+    let subs: Vec<_> = hierarchy::subtypes(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|n| n.name.to_string())
+    .collect();
     assert_eq!(subs, ["Dot"]);
 }
 
@@ -1178,7 +1191,12 @@ class Unrelated {}
     // 先建好索引；之后的子类型请求不应再逐个类查父类型。
     let _ = hir::source_direct_subtypes(&fx.db);
     let (subs, executions) = ide_db::record_executions(&fx.db, || {
-        hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
+        hierarchy::subtypes(
+            &fx.db,
+            crate::WindowScope::All,
+            hir::Platform::of_workspace(&fx.db),
+            &key,
+        )
     });
     let names: Vec<_> = subs.into_iter().map(|n| n.name.to_string()).collect();
     assert_eq!(names, ["Circle", "Square"]);
@@ -1206,10 +1224,15 @@ class Main {
     );
     let items = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let mut subs: Vec<_> = hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-        .into_iter()
-        .map(|n| n.name.to_string())
-        .collect();
+    let mut subs: Vec<_> = hierarchy::subtypes(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|n| n.name.to_string())
+    .collect();
     subs.sort();
     assert_eq!(subs, ["Kind", "Local", "new Shape() {…}"]);
     // 枚举常量的类体是枚举的子类
@@ -1217,6 +1240,7 @@ class Main {
     let kind = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
     let subs: Vec<_> = hierarchy::subtypes(
         &fx.db,
+        crate::WindowScope::All,
         hir::Platform::of_workspace(&fx.db),
         kind[0].key.as_ref().unwrap(),
     )
@@ -1240,7 +1264,12 @@ class Main {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
 
-    let incoming = hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key);
+    let incoming = hierarchy::incoming_calls(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    );
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "top");
 
@@ -1265,11 +1294,15 @@ class Main {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     assert_eq!(items[0].name, "count");
     let key = items[0].key.clone().unwrap();
-    let mut incoming: Vec<(String, usize)> =
-        hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-            .into_iter()
-            .map(|c| (c.target.name.to_string(), c.ranges.len()))
-            .collect();
+    let mut incoming: Vec<(String, usize)> = hierarchy::incoming_calls(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|c| (c.target.name.to_string(), c.ranges.len()))
+    .collect();
     incoming.sort();
     assert_eq!(incoming, [("read".to_owned(), 1), ("write".to_owned(), 2)]);
 }
@@ -1293,11 +1326,15 @@ class Use {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     assert_eq!(items[0].name, "Foo");
     let key = items[0].key.clone().unwrap();
-    let mut incoming: Vec<String> =
-        hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
-            .into_iter()
-            .map(|c| c.target.name.to_string())
-            .collect();
+    let mut incoming: Vec<String> = hierarchy::incoming_calls(
+        &fx.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&fx.db),
+        &key,
+    )
+    .into_iter()
+    .map(|c| c.target.name.to_string())
+    .collect();
     incoming.sort();
     assert_eq!(incoming, ["make", "supplier"]);
 }
@@ -1312,7 +1349,12 @@ class Use { Foo make() { return new Foo(1); } }
     );
     let items = hierarchy::prepare_call_hierarchy(&one.db, position(&one)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let incoming = hierarchy::incoming_calls(&one.db, hir::Platform::of_workspace(&one.db), &key);
+    let incoming = hierarchy::incoming_calls(
+        &one.db,
+        crate::WindowScope::All,
+        hir::Platform::of_workspace(&one.db),
+        &key,
+    );
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "make");
 
@@ -5143,7 +5185,13 @@ class Main { double f(Shape s) { return s.area() + s.area(); } }
             file_id: shape.file_id,
             offset: lens.range.start(),
         };
-        crate::code_lens::code_lens_count(&fx.db, &Default::default(), position, kind)
+        crate::code_lens::code_lens_count(
+            &fx.db,
+            crate::WindowScope::All,
+            &Default::default(),
+            position,
+            kind,
+        )
     };
     assert_eq!(count("area", crate::CodeLensKind::References), 2);
     assert_eq!(count("area", crate::CodeLensKind::Implementations), 1);
@@ -6423,7 +6471,8 @@ import static m.MediaType.TEXT_PLAIN;
 {marker}
 "#
     ));
-    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx))
+        .expect("没有跳转目标");
     let nav = &result.info[0];
     (slice(&fx, &nav.file, nav.focus_range).to_string(), nav.kind)
 }
@@ -6528,7 +6577,8 @@ import lombok.*;
 {usage}
 "#
         ));
-        let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+        let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx))
+            .expect("没有跳转目标");
         let nav = &result.info[0];
         assert_eq!(slice(&fx, &nav.file, nav.focus_range), expected, "{usage}");
         assert_eq!(nav.kind, SymbolKind::Method, "{usage}");
@@ -6566,7 +6616,8 @@ class Main {
 }
 "#,
     );
-    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx))
+        .expect("没有跳转目标");
     let nav = &result.info[0];
     assert_eq!(nav.kind, SymbolKind::Field);
     assert_eq!(slice(&fx, &nav.file, nav.focus_range), "staticKey");
@@ -6575,7 +6626,8 @@ class Main {
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);
-    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    let result =
+        navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.len(), 1);
     let nav = &result.info[0];
     let full = slice(&fx, &nav.file, nav.full_range);
@@ -6943,7 +6995,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "String s");
 }
 
@@ -6960,7 +7012,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "String s");
 }
 
@@ -6979,7 +7031,7 @@ class Main {
 }
 "#,
     );
-    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let result = hover::hover(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
     assert_eq!(result.info.signature, "String s");
 }
 
@@ -7423,7 +7475,7 @@ fn method_reference_to_overloaded_varargs_methods_uses_variable_arity() {
         ),
     ] {
         let fx = fixture(source);
-        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        let result = navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         assert_eq!(result.info.len(), 1, "{source}");
         let nav = &result.info[0];
         let target = slice(&fx, &nav.file, nav.full_range);
@@ -7457,10 +7509,15 @@ class Sub extends Base<String> {}
             "{base}//- /p/Use.java\npackage p;\nclass Use extends Sub {{\n    void f() {{\n        {body}\n        a.length();\n    }}\n}}\n"
         );
         let fx = fixture(&source);
-        let hover = hover::hover(&fx.db, position_at(&fx, "a = ")).unwrap();
+        let hover =
+            hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, "a = ")).unwrap();
         assert_eq!(hover.info.signature, "String a", "{body}");
-        let result = navigation::goto_definition(&fx.db, position_at(&fx, "length()"))
-            .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
+        let result = navigation::goto_definition(
+            &fx.db,
+            crate::WindowScope::All,
+            position_at(&fx, "length()"),
+        )
+        .unwrap_or_else(|| panic!("{body}: 没有跳转目标"));
         assert_eq!(result.info.len(), 1, "{body}");
         let nav = &result.info[0];
         assert_eq!(nav.kind, SymbolKind::Method, "{body}");
@@ -7496,7 +7553,7 @@ class LongFloatHover {
         ("SECOND", "static final boolean SECOND = true"),
         ("DELTA", "static final float DELTA = 0.0f"),
     ] {
-        let result = hover::hover(&fx.db, position_at(&fx, name)).unwrap();
+        let result = hover::hover(&fx.db, crate::WindowScope::All, position_at(&fx, name)).unwrap();
         assert_eq!(result.info.signature, expected);
     }
 }
@@ -8310,7 +8367,8 @@ fn inaccessible_member_type_of_a_static_import_comes_last() {
              static class Builder {{}}\n    public static int Builder() {{ return 0; }}\n}}\n\
              {others}//- /app/Use.java\npackage app;\n{imports}\nclass Use {{ Buil$0der b; }}\n"
         ));
-        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        let result =
+            navigation::goto_definition(&fx.db, crate::WindowScope::All, position(&fx)).unwrap();
         match &result.info[0].file {
             NavFile::Source(id) => {
                 let file = fx.files.iter().find(|file| file.file_id == *id);
