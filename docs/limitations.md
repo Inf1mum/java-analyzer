@@ -231,6 +231,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   instance-method receiver in the matching branch. More complex bindings, effectful scrutinees,
   pre-constructor local updates or control flow that cannot be represented safely still fall
   back to a stub.
+  Synchronized returns with primitive or null literals stored in stack temporaries after
+  monitor exit can be recovered; unsupported monitor control-flow patterns still fall back.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes.
   Lexical unqualified superclass field reads are supported for accessible class fields; qualified
   `super` field access, private superclass fields and interface field lookup through `super` remain
