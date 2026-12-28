@@ -202,7 +202,7 @@ fn is_body(node: &SyntaxNode) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use base_db::{FileId, FileKind, SourceRootKind};
+    use base_db::{FileId, FileKind, SourceRootKind, WindowScope};
     use test_fixture::{split_fixture, MINICORE};
 
     use crate::{references, AnalysisHost, Change, CodeLensKind, FileChange, FilePosition};
@@ -319,7 +319,7 @@ class Far {
 
         /// 每个标识符处查到的引用和不用缓存时相同。
         fn check(&self, what: &str) {
-            let analysis = self.host.analysis();
+            let analysis = self.host.analysis(WindowScope::All);
             for (i, (path, text)) in self.files.iter().enumerate() {
                 if path.starts_with("/java/") {
                     continue;
@@ -358,10 +358,13 @@ class Far {
             offset: (project.files[id].1.find("run(int").unwrap() as u32).into(),
         };
         let count = |project: &Project| {
-            project.host.analysis().record_query_events(|a| {
-                a.code_lens_count(position(project), CodeLensKind::References)
-                    .unwrap()
-            })
+            project
+                .host
+                .analysis(WindowScope::All)
+                .record_query_events(|a| {
+                    a.code_lens_count(position(project), CodeLensKind::References)
+                        .unwrap()
+                })
         };
         assert_eq!(count(&project).0, 5);
         project.edit("/p/Base.java", "int x = a + size;", "int x = run(a - 1);");
@@ -579,7 +582,7 @@ public class Q { public void hit() {} }
             offset: (project.files[id].1.find("size;").unwrap() as u32).into(),
         };
         for i in 0..20 {
-            let analysis = project.host.analysis();
+            let analysis = project.host.analysis(WindowScope::All);
             let (started, running) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
                 started.send(()).unwrap();
@@ -602,7 +605,7 @@ public class Q { public void hit() {} }
         let mut project = Project::new();
         project.check("initial");
         project.edit("/p/Base.java", "return x;", "return x + 1;");
-        let old = project.host.analysis();
+        let old = project.host.analysis(WindowScope::All);
         let id = project.id("/p/Base.java");
         project.host.apply_change(Change {
             kinds: vec![(FileId(id as u32), KIND)],

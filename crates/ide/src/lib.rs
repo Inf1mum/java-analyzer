@@ -61,13 +61,13 @@ use std::{
 
 use base_db::{
     salsa::{self, Setter},
-    workspace, FileEntry, ProjectGraph, SourceFile,
+    workspace, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowProject,
 };
 use ide_db::RootDatabase;
 use rayon::prelude::*;
 use syntax::{TextRange, TextSize};
 
-pub use base_db::{FileId, FileKind, LineCol, LineIndex};
+pub use base_db::{FileId, FileKind, LineCol, LineIndex, WindowScope};
 pub use ide_completion::{
     CompletionConfig, CompletionItem, CompletionItemKind, CompletionList,
     CompletionResolve as DefKey,
@@ -239,6 +239,10 @@ pub struct AnalysisHost {
     /// 文本已经是低耐久度的文件（见 [`AnalysisHost::apply_change`]）。
     low_durability_files: rustc_hash::FxHashSet<FileId>,
     usages: Arc<usage_cache::UsageCache>,
+    /// 各个窗口的范围，见 [`AnalysisHost::set_windows`]
+    windows: rustc_hash::FxHashMap<u64, ScopeContents>,
+    /// 建过的全部范围：salsa 不释放输入，没有窗口用的留着给以后的窗口
+    scopes: Vec<ScopeContents>,
 }
 
 impl Default for AnalysisHost {
@@ -253,7 +257,77 @@ impl AnalysisHost {
             db: RootDatabase::new(),
             low_durability_files: Default::default(),
             usages: Default::default(),
+            windows: Default::default(),
+            scopes: Vec::new(),
         }
+    }
+
+    /// 更新各个窗口（宿主给的编号）看得到的内容；不在列表里的窗口已经离开。
+    ///
+    /// 内容相同的窗口共用一个 [`ScopeContents`]；窗口的内容变了也尽量沿用原来那个，以它为键的
+    /// 缓存才能靠核对依赖复用。
+    pub fn set_windows(&mut self, windows: Vec<(u64, Arc<WindowProject>, WindowFiles)>) {
+        let same = |host: &Self, project: &Arc<WindowProject>, files: &WindowFiles| {
+            host.scopes.iter().copied().find(|scope| {
+                scope.project(&host.db) == project && **scope.files(&host.db) == *files
+            })
+        };
+        let previous = std::mem::take(&mut self.windows);
+        // 先定下内容没变的，免得它们的范围被别的窗口改写
+        let mut changed = Vec::new();
+        for (window, project, files) in windows {
+            match same(self, &project, &files) {
+                Some(scope) => {
+                    self.windows.insert(window, scope);
+                }
+                None => changed.push((window, project, files)),
+            }
+        }
+        for (window, project, files) in changed {
+            // 前面的窗口可能刚换成了同样的内容
+            if let Some(scope) = same(self, &project, &files) {
+                self.windows.insert(window, scope);
+                continue;
+            }
+            let unused = |scope: &ScopeContents| !self.windows.values().any(|used| used == scope);
+            let reusable = previous.get(&window).copied().filter(unused).or_else(|| {
+                let mut free = self.scopes.iter().copied();
+                free.find(|scope| unused(scope) && !previous.values().any(|used| used == scope))
+            });
+            let scope = match reusable {
+                Some(scope) => {
+                    if *scope.project(&self.db) != project {
+                        scope
+                            .set_project(&mut self.db)
+                            .with_durability(salsa::Durability::MEDIUM)
+                            .to(project);
+                    }
+                    if **scope.files(&self.db) != files {
+                        scope
+                            .set_files(&mut self.db)
+                            .with_durability(salsa::Durability::LOW)
+                            .to(Arc::new(files));
+                    }
+                    scope
+                }
+                None => {
+                    let scope = ScopeContents::builder(project, Arc::new(files))
+                        .project_durability(salsa::Durability::MEDIUM)
+                        .files_durability(salsa::Durability::LOW)
+                        .new(&self.db);
+                    self.scopes.push(scope);
+                    scope
+                }
+            };
+            self.windows.insert(window, scope);
+        }
+    }
+
+    /// 窗口 `window` 的范围（见 [`AnalysisHost::set_windows`]）。
+    pub fn window_scope(&self, window: u64) -> WindowScope {
+        self.windows
+            .get(&window)
+            .map_or(WindowScope::Nothing, |scope| WindowScope::Window(*scope))
     }
 
     /// 释放已经被新结果取代、按 salsa 的做法要留到下一个版本才释放的旧缓存（重新导入后旧的
@@ -267,8 +341,9 @@ impl AnalysisHost {
         }
         let suspend = |db: &mut RootDatabase, suspend: bool| {
             base_db::suspend_parse_lru(db, suspend);
+            hir::suspend_lru(db, suspend);
             ide_db::imports::suspend_import_positions_lru(db, suspend);
-            ide_diagnostics::suspend_used_identifiers_lru(db, suspend);
+            ide_diagnostics::suspend_lru(db, suspend);
         };
         suspend(&mut self.db, true);
         salsa::Database::trigger_lru_eviction(&mut self.db);
@@ -276,11 +351,12 @@ impl AnalysisHost {
         true
     }
 
-    /// 取一个快照。代价很小（共享存储）。
-    pub fn analysis(&self) -> Analysis {
+    /// 取一个快照。代价很小（共享存储）。`scope` 是发起请求的窗口看得到的范围。
+    pub fn analysis(&self, scope: WindowScope) -> Analysis {
         Analysis {
             db: self.db.clone(),
             usages: self.usages.clone(),
+            scope,
         }
     }
 
@@ -539,6 +615,7 @@ const MEDIUM_DURABILITY_FILES: usize = 5000;
 pub struct Analysis {
     db: RootDatabase,
     usages: Arc<usage_cache::UsageCache>,
+    scope: WindowScope,
 }
 
 /// 依赖库里的一个类的来源信息，供宿主把它"物化"成可以打开的文件。
@@ -653,7 +730,7 @@ impl Analysis {
         })
     }
 
-    /// 全部工作区源文件（不含依赖库的源码）。
+    /// 窗口自己的工作区源文件（不含依赖库的源码）。
     pub fn workspace_files(&self) -> Cancellable<Vec<FileId>> {
         self.with_db(|db| {
             workspace(db)
@@ -661,6 +738,7 @@ impl Analysis {
                 .workspace_files()
                 .into_iter()
                 .map(|(file_id, _)| file_id)
+                .filter(|file_id| self.scope.has_file(db, *file_id))
                 .collect()
         })
     }
@@ -674,14 +752,14 @@ impl Analysis {
         })
     }
 
-    /// 预热：解析所有工作区文件并建立符号索引。返回（文件数，符号数）。
+    /// 预热：解析所有工作区文件并建立符号索引，都是整个进程一份的。返回（文件数，符号数）。
     pub fn prime_caches(&self) -> Cancellable<(usize, usize)> {
         self.with_db(|db| {
             let files = workspace(db).files(db).workspace_files();
             warm_source_declarations(db, &files, source_warmup_workers(files.len()));
-            let symbols = ide_db::symbol_index::source_symbol_index(db).len();
+            let symbols = ide_db::symbol_index::source_symbol_index(db, WindowScope::All).len();
             for platform in hir::Platform::all(db) {
-                ide_db::symbol_index::source_type_index(db, platform);
+                ide_db::symbol_index::source_type_index(db, platform, WindowScope::All);
                 ide_db::symbol_index::binary_class_index(db, platform);
             }
             // Spring 的元数据要扫全部 Java 源码找 `@ConfigurationProperties`：有 Spring 配置的
@@ -779,7 +857,7 @@ impl Analysis {
     ) -> Cancellable<CompletionList> {
         self.with_db(|db| {
             if let Some(file) = Self::file(db, position.file_id) {
-                return ide_completion::completions(db, file, position.offset, config);
+                return ide_completion::completions(db, file, position.offset, config, self.scope);
             }
             let Some(r) = Self::config_file(db, position.file_id) else {
                 return CompletionList::default();
@@ -911,7 +989,9 @@ impl Analysis {
         limit: usize,
         library_limit: usize,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| navigation::workspace_symbols(db, query, limit, library_limit))
+        self.with_db(|db| {
+            navigation::workspace_symbols(db, self.scope, query, limit, library_limit)
+        })
     }
 
     pub fn file_structure(&self, file_id: FileId) -> Cancellable<Vec<StructureNode>> {
@@ -1077,7 +1157,7 @@ impl Analysis {
 
     /// 光标 / 选区处可用的代码操作。
     pub fn assists(&self, range: FileRange) -> Cancellable<Vec<Assist>> {
-        self.with_db(|db| assists::assists(db, range))
+        self.with_db(|db| assists::assists(db, range, self.scope))
     }
 
     /// 提取接口对话框的数据：候选接口名、包和可以提取的方法。
@@ -1486,7 +1566,7 @@ impl Analysis {
             ))),
             ..Change::default()
         });
-        host.analysis()
+        host.analysis(WindowScope::All)
             .class_stub(binary_name, Some(index), decompile)
     }
 

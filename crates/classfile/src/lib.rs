@@ -112,6 +112,8 @@ pub struct ClassPath {
     containers: Vec<Arc<dyn ClassContainer>>,
     classes: FxHashMap<SmolStr, ClassEntry>,
     summaries: Vec<ClassSummary>,
+    /// 每个容器的类在 `summaries` 里的起点（容器下标在后）：一个容器的类是连续的一段
+    summary_starts: Vec<(u32, u32)>,
     /// 包（斜杠形式）→ 该包下的顶层类简单名
     package_classes: FxHashMap<SmolStr, Vec<SmolStr>>,
     /// 包 → 直接子包的最后一段名字
@@ -203,10 +205,22 @@ impl ClassPath {
         self.content_keys == other.content_keys && self.content_keys.iter().all(Option::is_some)
     }
 
+    /// Whether this class path was built from the same containers and their files have not changed since.
+    /// Compares the stamps that [`same_files`](ClassPath::same_files) compares, before anything is built.
+    pub fn is_built_from(&self, containers: &[Arc<dyn ClassContainer>]) -> bool {
+        let same = |(key, container): (&Option<u64>, &Arc<dyn ClassContainer>)| {
+            key.is_some() && *key == cache::content_key(container.as_ref())
+        };
+        self.content_keys.len() == containers.len()
+            && self.content_keys.iter().zip(containers).all(same)
+    }
+
     // 同一个父类型名、同一个被遮蔽的类名在各个容器里各读出一份字符串；改用表里已有的键
     // （`SmolStr` 克隆只增加引用计数），重复的那份随即释放。查表本来就要做，不多查一次。
     fn add_summaries(&mut self, container_idx: u32, summaries: Vec<ClassSummary>) {
         let is_jdk = self.is_jdk_container(container_idx);
+        self.summary_starts
+            .push((self.summaries.len() as u32, container_idx));
         for mut summary in summaries {
             if is_jdk && !self.jdk_packages.contains(package_of(&summary.name)) {
                 self.jdk_packages
@@ -310,6 +324,12 @@ impl ClassPath {
         &self.summaries
     }
 
+    /// `summaries()[summary]` 所在的容器。
+    pub fn container_of_summary(&self, summary: u32) -> u32 {
+        let starts = &self.summary_starts;
+        starts[starts.partition_point(|(start, _)| *start <= summary) - 1].1
+    }
+
     /// 只统计 `containers` 里的类的指纹（二进制名、容器和摘要）：路径没变但目录里的
     /// class 文件重新编译过时，用它判断重建后的类路径是否真的不同。同名类被更靠前的
     /// 容器遮蔽时摘要不可见，只记名字、容器和能不能导入。
@@ -407,6 +427,9 @@ impl ClassPath {
             .containers
             .iter()
             .zip(map_containers(&self.containers, |c| {
+                if !c.may_have_resource(entries) {
+                    return Vec::new();
+                }
                 entries
                     .iter()
                     .enumerate()
@@ -674,6 +697,40 @@ mod tests {
     }
 
     #[test]
+    fn batched_resources_of_jars_follow_a_replaced_jar() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ja-jar-resources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |jar: &str, entry: &str, text: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file(entry, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            let new = dir.join("new");
+            std::fs::write(&new, zip.finish().unwrap().into_inner()).unwrap();
+            std::fs::rename(new, dir.join(jar)).unwrap();
+        };
+        write("one.jar", "META-INF/a.json", "one");
+        write("two.jar", "META-INF/b.json", "two");
+        let mut path = ClassPath::default();
+        for jar in ["one.jar", "two.jar"] {
+            path = path.with_container(Arc::new(JarContainer::new(dir.join(jar))));
+        }
+        let read = || -> Vec<String> {
+            path.read_resources_many(&["META-INF/a.json"])
+                .into_iter()
+                .map(|(_, bytes)| String::from_utf8(bytes).unwrap())
+                .collect()
+        };
+        assert_eq!(read(), ["one"]);
+        write("two.jar", "META-INF/a.json", "new two");
+        assert_eq!(read(), ["one", "new two"]);
+        write("one.jar", "META-INF/b.json", "new one");
+        assert_eq!(read(), ["new two"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn class_path_fingerprint_tracks_container_contents() {
         let dir = std::env::temp_dir().join(format!("ja-fingerprint-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -801,6 +858,10 @@ mod tests {
         assert!(path.is_importable(0, "a/Both"));
         assert!(!path.is_importable(1, "a/Both"));
         assert!(path.is_jdk_package("j") && !path.is_jdk_package("a"));
+        for (idx, summary) in path.summaries().iter().enumerate() {
+            let first = path.containers_of(&summary.name).next();
+            assert_eq!(Some(path.container_of_summary(idx as u32)), first);
+        }
 
         // 被遮蔽的那一份改成非公开：指纹要变，不然查到的还是旧结果
         assert_eq!(path.fingerprint_of(&[2]), build(true).fingerprint_of(&[2]));
