@@ -199,6 +199,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
+  Branching constructor arguments can be recovered when their evaluation order fits a single
+  initial `this(...)` or `super(...)` call. Pre-constructor local updates or complex control flow
+  that cannot be represented safely still fall back to a stub.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
   code fragments support partially sized arrays but assign only to their own declared variables
   (not array elements or fields). Evaluation invokes methods only on threads
