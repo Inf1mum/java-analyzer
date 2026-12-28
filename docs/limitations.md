@@ -141,7 +141,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   mappings are not supported. Direct scalar keys below concrete source-backed `List<Pojo>` /
   `Map<String, Pojo>` elements can be completed for unambiguous JavaBean setters and plain records.
   Other element types, nested collection-member completion and unknown-key checking remain
-  unsupported. HTTP client interfaces are linked to shared contracts by simple name.
+  unsupported. Shared HTTP contract and inherited-route type links use
+  resolved Java type identities; unresolved unqualified references without an explicit import fall
+  back only to a unique source declaration. Contract method matching still uses name and parameter
+  count.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Maven
