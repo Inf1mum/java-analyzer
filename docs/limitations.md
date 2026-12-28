@@ -11,7 +11,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   array creation and varargs declarations. Module visibility is checked for imports (including
   `import module`) and type references (including resolved single-interface targets of lambdas
   and method references) in main sources of modules with a `module-info.java`, not against
-  automatic modules.
+  automatic-module packages. A required automatic module known as a compile dependency
+  no longer disables definite ordinary named-module checks (workspace source, JDK and proven
+  readable binary descriptor origins); automatic-module readability, package ownership, and
+  module-import checks remain conservative without explicit module-path information.
   Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
