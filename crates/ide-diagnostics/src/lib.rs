@@ -4912,6 +4912,46 @@ class C { }
         }
     }
 
+    #[test]
+    fn duplicate_classes_include_generated_sources_of_the_same_compilation() {
+        for (first, second, expected) in [
+            (SourceRootKind::Main, SourceRootKind::Generated, 1),
+            (SourceRootKind::Test, SourceRootKind::GeneratedTest, 1),
+            (SourceRootKind::Main, SourceRootKind::GeneratedTest, 0),
+            (SourceRootKind::Generated, SourceRootKind::Test, 0),
+            (SourceRootKind::Generated, SourceRootKind::GeneratedTest, 0),
+        ] {
+            let mut fx = fixture(
+                r#"
+//- /a/first/p/C.java
+package p;
+class C {}
+//- /a/second/p/C.java
+package p;
+class C {}
+"#,
+            );
+            assign_modules(
+                &mut fx,
+                &[
+                    ("/a/first/p/C.java", 0, first),
+                    ("/a/second/p/C.java", 0, second),
+                ],
+            );
+            let count = ["/a/first/p/C.java", "/a/second/p/C.java"]
+                .into_iter()
+                .map(|path| {
+                    let file = fx.file_by_path(path).source;
+                    diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+                        .iter()
+                        .filter(|d| d.code == DiagnosticCode::DuplicateClass)
+                        .count()
+                })
+                .sum::<usize>();
+            assert_eq!(count, expected, "{first:?} vs {second:?}");
+        }
+    }
+
     /// 同一个上下文里的两个同名顶层类，即使全局索引的主副本在另一个模块里，也要报；
     /// 报在编译顺序靠后的那个文件上，靠前的仍然干净。
     #[test]
@@ -7723,6 +7763,161 @@ class Main {
         let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
         let diags = diagnostics(&fx.db, main, &DiagnosticsConfig::default());
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn generated_main_does_not_see_ordinary_test_sources() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/demo/Main.java
+package demo;
+class Main { GeneratedMain g; }
+//- /app/src/test/java/demo/TestOnly.java
+package demo;
+class TestOnly { GeneratedMain g; }
+//- /app/target/generated-sources/annotations/demo/GeneratedMain.java
+package demo;
+class GeneratedMain { TestOnly test; }
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+            ],
+        );
+        for (path, expected) in [
+            ("/app/src/main/java/demo/Main.java", 0),
+            ("/app/src/test/java/demo/TestOnly.java", 0),
+            (
+                "/app/target/generated-sources/annotations/demo/GeneratedMain.java",
+                1,
+            ),
+        ] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            let unresolved = diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                .count();
+            assert_eq!(unresolved, expected, "{path}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn generated_test_source_visibility_matches_maven_compilations() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/demo/Main.java
+package demo;
+class Main { GeneratedMain main; GeneratedTest missing; }
+//- /app/src/test/java/demo/Tests.java
+package demo;
+class Tests { GeneratedMain main; GeneratedTest test; }
+//- /app/target/generated-sources/annotations/demo/GeneratedMain.java
+package demo;
+class GeneratedMain { Tests missing; GeneratedTest missingToo; }
+//- /app/target/generated-test-sources/test-annotations/nonmatching/GeneratedTest.java
+package demo;
+class GeneratedTest { GeneratedMain main; Tests tests; }
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+                (
+                    "/app/target/generated-test-sources/test-annotations",
+                    SourceRootKind::GeneratedTest,
+                ),
+            ],
+        );
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        project.modules[0].language_level = Some(17);
+        project.modules[0].test_language_level = Some(21);
+        ws.set_project(db).to(Arc::new(project));
+        for (path, expected, level) in [
+            ("/app/src/main/java/demo/Main.java", 1, 17),
+            ("/app/src/test/java/demo/Tests.java", 0, 21),
+            ("/app/target/generated-sources/annotations/demo/GeneratedMain.java", 2, 17),
+            ("/app/target/generated-test-sources/test-annotations/nonmatching/GeneratedTest.java", 0, 21),
+        ] {
+            let file = fx.file_by_path(path).source;
+            assert_eq!(language_level::language_level(&fx.db, file), Some(level));
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert_eq!(diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedType).count(), expected, "{path}: {diags:?}");
+            assert!(!diags.iter().any(|d| d.code == DiagnosticCode::PackageMismatch), "{path}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn generated_test_classes_are_visible_through_test_jar_dependencies_only() {
+        let mut fx = fixture(
+            r#"
+//- /lib/main/demo/GeneratedMain.java
+package demo;
+public class GeneratedMain {}
+//- /lib/test/demo/GeneratedTest.java
+package demo;
+public class GeneratedTest {}
+//- /app/demo/Use.java
+package demo;
+class Use { GeneratedMain main; GeneratedTest missing; }
+//- /test-jar/demo/Use.java
+package demo;
+class Use { GeneratedTest test; }
+"#,
+        );
+        assign_modules_with_deps(
+            &mut fx,
+            &[
+                (
+                    "/lib/main/demo/GeneratedMain.java",
+                    0,
+                    SourceRootKind::Generated,
+                ),
+                (
+                    "/lib/test/demo/GeneratedTest.java",
+                    0,
+                    SourceRootKind::GeneratedTest,
+                ),
+                ("/app/demo/Use.java", 1, SourceRootKind::Main),
+                ("/test-jar/demo/Use.java", 2, SourceRootKind::Main),
+            ],
+            &[(1, 0)],
+        );
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        project.modules[2].dependencies.push(Dependency {
+            target: DependencyTarget::ModuleTests(ModuleId(0)),
+            scope: Scope::Compile,
+        });
+        ws.set_project(db).to(Arc::new(project));
+        for (path, expected) in [("/app/demo/Use.java", 1), ("/test-jar/demo/Use.java", 0)] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert_eq!(
+                diags
+                    .iter()
+                    .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                    .count(),
+                expected,
+                "{path}: {diags:?}"
+            );
+        }
     }
 
     /// #706：Lombok 往手写的构建器类里补存放设置项的字段。构建器实例方法里不加限定的 `label`

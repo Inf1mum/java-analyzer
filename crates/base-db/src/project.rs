@@ -17,8 +17,20 @@ pub struct LibraryId(pub u32);
 pub enum SourceRootKind {
     Main,
     Test,
-    /// 注解处理器等生成的代码
+    /// 注解处理器等生成的主代码。
     Generated,
+    /// 注解处理器等生成的测试代码。
+    GeneratedTest,
+}
+
+impl SourceRootKind {
+    pub fn is_test(self) -> bool {
+        matches!(self, Self::Test | Self::GeneratedTest)
+    }
+
+    pub fn is_generated(self) -> bool {
+        matches!(self, Self::Generated | Self::GeneratedTest)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -30,10 +30,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   variable without a functional-interface bound could accept is reported (`List.of(() -> {})`);
   when the target type or another argument may still determine it, nothing is reported.
 - **Duplicate top-level classes** are compared per compile context: the same module and the same
-  kind of source root (main vs test / generated) count as one javac invocation, and files outside
-  any known source root count as one context together. Generated sources are leniently grouped
-  with test roots, so a generated class that collides with a handwritten main-source class is not
-  reported. Top-level type declarations in compact source files are checked for duplicate member
+  compilation scope (main vs test, including their generated sources) count as one javac invocation,
+  and files outside any known source root count as one context together. Top-level type declarations in compact source files are checked for duplicate member
   names within their implicit class, as are conflicts with explicit enclosing type declarations.
   Conflicts with the implicit class's implementation-derived name are not checked.
 - **Explicit constructor invocations** must be direct statements of their own constructor body.
@@ -125,8 +123,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   not completed or checked. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
-  p2 cache. Generated sources are not split into main and test, so main code can see classes
-  generated only for tests. Maven
+  p2 cache. Maven
   version ranges resolve against versions already in the local repository; nearest-wins arbitration
   does not re-check hard ranges (direct `lib:1.0` vs transitive `lib:[1.1,2.0)` keeps 1.0); remote
   metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss
