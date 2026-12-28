@@ -78,7 +78,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
     or protected access, including incoming references. Protected members remain usable through
     valid subclass receivers, static access and permitted superclass/anonymous construction;
     unresolved references are not a proof that every remaining access is safe.
-  - A file that only uses a static import gets an unused import after a move.
+  - Static-member moves add ordinary imports only for rewritten class-qualified references;
+    existing imports that become unused are not automatically cleaned up.
   - `Builder::finish` drops overlapping edits silently.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
