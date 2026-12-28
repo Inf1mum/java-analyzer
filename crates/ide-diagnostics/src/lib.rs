@@ -1767,7 +1767,7 @@ fn import_diagnostics(
 /// 命名模块里，声明和表达式里提到的类型也必须在读得到、并且导出了的包里（JLS §7.7）。
 ///
 /// 处理 [`ast::ClassType`]（字段 / 形参 / 类型实参 / 强制转换 / extends / implements / throws /
-/// catch / 记录组件等所有写类型的位置）、注解类型和 lambda 的目标函数式接口。import 行由
+/// catch / 记录组件等所有写类型的位置）、注解类型和 lambda / 方法引用的目标函数式接口。import 行由
 /// [`import_diagnostics`] 负责，这里跳过。只在没有语法错误时调用。
 fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
     let Some(access) = module_access::module_access(db, file) else {
@@ -1776,10 +1776,10 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
     let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
-    // 同一个成员里已经写出来的类型：那里已经报过，lambda 的目标类型不再重复报。javac 也只在
-    // 目标类型没写出来时（`api.setFn(x -> x)`）报 `Fn is not visible`。
+    // 同一个成员里已经写出来的类型：那里已经报过，目标类型不再重复报。
+    // 例如 `api.setFn(x -> x)` 和 `api.setFn(Foo::bar)` 的目标类型没有写出来。
     let mut mentioned: FxHashSet<(TextRange, hir::ClassId)> = FxHashSet::default();
-    let mut lambdas: Vec<(ast::LambdaExpr, TextRange)> = Vec::new();
+    let mut functional_exprs: Vec<(ast::Expr, TextRange)> = Vec::new();
     for node in root.descendants() {
         if node
             .ancestors()
@@ -1829,13 +1829,14 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
                     unused: false,
                 });
             }
-        } else if let Some(lambda) = ast::LambdaExpr::cast(node.clone()) {
-            lambdas.push((lambda, member_range(&node)));
+        } else if let Some(expr @ (ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_))) =
+            ast::Expr::cast(node.clone())
+        {
+            functional_exprs.push((expr, member_range(&node)));
         }
     }
-    // lambda 的目标函数式接口：写在别处的目标类型已经报过时不重复
-    for (lambda, member) in lambdas {
-        let expr = ast::Expr::LambdaExpr(lambda.clone());
+    // lambda / 方法引用的目标函数式接口：写在别处的目标类型已经报过时不重复
+    for (expr, member) in functional_exprs {
         let Some(hir::Ty::Class(class, _)) = sema.type_of_expr(file, &expr) else {
             continue;
         };
@@ -1844,7 +1845,7 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
         }
         if let Some(message) = access.check_class(db, &graph, class) {
             out.push(Diagnostic {
-                range: lambda.syntax().text_range(),
+                range: expr.syntax().text_range(),
                 message,
                 severity: Severity::Error,
                 code: DiagnosticCode::InaccessibleMember,
@@ -3996,6 +3997,116 @@ public interface Itf {
             .map(|(_, text)| text)
             .collect();
         assert_eq!(inaccessible_imports, ["other.api.Nx"], "{imported:?}");
+    }
+
+    #[test]
+    fn module_method_reference_targets() {
+        let text = r#"
+//- /app/module-info.java
+module m.app { requires m.core; }
+//- /app/app/Main.java
+package app;
+import core.api.Api;
+class Main {
+    static int inc(int x) { return x + 1; }
+    int dec(int x) { return x - 1; }
+    void f(Api api) {
+        api.hidden(Main::inc);
+        api.hidden(this::dec);
+        api.supply(StringBuilder::new);
+        api.list(Main::inc);
+        api.generic(String::length);
+        api.unread(Main::inc);
+        api.hidden(x -> x + 1);
+        api.exposed(Main::inc);
+        api.qualified(Main::inc);
+        Runnable runnable = System.out::println;
+    }
+    void written(core.internal.Fn forbidden, Api api) {
+        api.hidden(Main::inc);
+    }
+}
+//- /core/module-info.java
+module m.core {
+    requires m.other;
+    exports core.api;
+    exports core.qualified to m.app;
+}
+//- /core/core/api/Api.java
+package core.api;
+public class Api {
+    public void hidden(core.internal.Fn f) {}
+    public void supply(core.internal.Make f) {}
+    public void list(core.internal.Fn... f) {}
+    public void generic(core.internal.Gen<String> f) {}
+    public void unread(other.api.Fn f) {}
+    public void exposed(Fn f) {}
+    public void qualified(core.qualified.Fn f) {}
+}
+//- /core/core/api/Fn.java
+package core.api; public interface Fn { int f(int x); }
+//- /core/core/internal/Fn.java
+package core.internal; public interface Fn { int f(int x); }
+//- /core/core/internal/Make.java
+package core.internal; public interface Make { StringBuilder create(); }
+//- /core/core/internal/Gen.java
+package core.internal; public interface Gen<T> { int f(T s); }
+//- /core/core/qualified/Fn.java
+package core.qualified; public interface Fn { int f(int x); }
+//- /other/module-info.java
+module m.other { exports other.api; }
+//- /other/other/api/Fn.java
+package other.api; public interface Fn { int f(int x); }
+"#;
+        let roots = [
+            ("/app/module-info.java", 0),
+            ("/app/app/Main.java", 0),
+            ("/core/module-info.java", 1),
+            ("/core/core/api/Api.java", 1),
+            ("/core/core/api/Fn.java", 1),
+            ("/core/core/internal/Fn.java", 1),
+            ("/core/core/internal/Make.java", 1),
+            ("/core/core/internal/Gen.java", 1),
+            ("/core/core/qualified/Fn.java", 1),
+            ("/other/module-info.java", 2),
+            ("/other/other/api/Fn.java", 2),
+        ];
+        let checked = |text| {
+            check_path_in_modules(
+                text,
+                &roots,
+                &[(0, 1), (0, 2), (1, 2)],
+                "/app/app/Main.java",
+            )
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+        };
+        // The written target type is already diagnosed; do not duplicate it at the reference.
+        assert_eq!(
+            checked(text),
+            [
+                "Main::inc",
+                "this::dec",
+                "StringBuilder::new",
+                "Main::inc",
+                "String::length",
+                "Main::inc",
+                "x -> x + 1",
+                "core.internal.Fn",
+            ]
+        );
+        // Unknown requires or accessible targets should not add speculative reports.
+        let unresolved = text.replace("requires m.core;", "requires m.core; requires m.missing;");
+        assert!(checked(&unresolved).is_empty());
+        let visible = text
+            .replace("requires m.core;", "requires m.core; requires m.other;")
+            .replace(
+                "exports core.api;",
+                "exports core.api; exports core.internal;",
+            );
+        assert!(checked(&visible).is_empty());
     }
 
     /// 可读且导出的包、java.base、本模块里的类型不报；import 行的检查保持不变。
