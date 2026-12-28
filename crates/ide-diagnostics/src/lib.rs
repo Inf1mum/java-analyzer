@@ -24387,6 +24387,78 @@ public abstract class Base<T> implements Iterator<T> {
         assert_eq!(inaccessible.len(), 1, "{diags:?}");
         assert!(inaccessible[0].1.contains("allDone"), "{diags:?}");
     }
+
+    /// A poly-expression wrapper around the argument must not stop the adaptation:
+    /// parentheses are transparent (`(with(-1))` is a poly expression exactly when its
+    /// operand is), and a reference conditional in an invocation context is itself a poly
+    /// expression whose every reference operand is typed against the target (JLS 15.25) —
+    /// so `flag ? with(-1) : null` and `flag ? with(-1) : with(-2)` adapt their operands
+    /// like the bare call does. The first pass pinned the operand's type variable
+    /// standalone (`E = Integer` from `-1`) and reported a false argument-mismatch on
+    /// code javac compiles. Shapes javac rejects must stay reported: a conditional whose
+    /// arm cannot take the target's value (`E extends Number` vs `Object`) and one whose
+    /// arm is a `new` expression that fixes the conditional's own inference.
+    #[test]
+    fn inapplicable_call_adapts_poly_expression_wrappers_around_the_argument() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.Collection;
+import java.util.List;
+
+class Drop {
+    static <T, R extends Collection<T>> R drop(T[] array, int count, R target) { return target; }
+}
+
+class Lists {
+    static <E> List<E> with(E... es) { return null; }
+}
+
+class Nums {
+    static <E extends Number> List<E> nums(E... es) { return null; }
+}
+
+class Main {
+    static Object[] objs() { return null; }
+    Object ok1() {
+        return Drop.drop(objs(), 5, (Lists.with(-1)));
+    }
+    Object ok2() {
+        return Drop.drop(objs(), 5, ((Lists.with(-1))));
+    }
+    Object ok3(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : null);
+    }
+    Object ok4(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : Lists.with(-2));
+    }
+    Object bad1(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : Nums.nums(1));
+    }
+    Object bad2(boolean flag) {
+        return Drop.drop(objs(), 5, flag ? Lists.with(-1) : new java.util.ArrayList<Integer>());
+    }
+    void run() {
+        System.out.println("" + ok1() + ok2() + ok3(true) + ok4(false) + bad1(true) + bad2(true));
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert_eq!(bad.len(), 2, "{diags:?}");
+        assert!(
+            bad.iter().all(|(_, text)| text.contains("drop")),
+            "{diags:?}"
+        );
+    }
     /// A constructor reference pins the enclosing call's own inference variables from
     /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes
     /// `X = String` (the `Blank(String)` constructor is the only candidate the function
