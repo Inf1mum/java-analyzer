@@ -86,32 +86,43 @@ impl Builder {
         self.edits.push((file.file_id(db), edit));
     }
 
-    fn finish(mut self) -> SourceChange {
+    fn finish(mut self) -> Result<SourceChange, Vec<String>> {
         let mut seen = FxHashSet::default();
         self.edits
             .retain(|(file_id, edit)| seen.insert((*file_id, edit.range, edit.new_text.clone())));
-        self.edits.sort_by_key(|(file_id, edit)| {
-            (
-                *file_id,
-                edit.range.start(),
-                std::cmp::Reverse(edit.range.end()),
-            )
-        });
+        // Stable ordering places insertions before a replacement at the
+        // same start, preserving the order of insertions at that position.
+        self.edits
+            .sort_by_key(|(file_id, edit)| (*file_id, edit.range.start(), edit.range.end()));
         let mut kept: Vec<(crate::FileId, TextEdit)> = Vec::new();
-        let mut last_end: FxHashMap<crate::FileId, TextSize> = FxHashMap::default();
         for (file_id, edit) in self.edits {
-            let end = last_end.entry(file_id).or_insert_with(|| TextSize::from(0));
-            if edit.range.start() < *end {
-                continue;
+            if let Some((last_file, last)) = kept.last_mut() {
+                if *last_file == file_id {
+                    if edit.range.start() < last.range.end() {
+                        // A move's declaration and reference changes are one
+                        // operation. Dropping one edit can leave invalid Java
+                        // or unresolved references to a removed declaration.
+                        return Err(fail(base_db::trs!(
+                            "移动产生了冲突的文本修改，未生成任何更改",
+                            "The move produces conflicting text edits; no changes were generated"
+                        )));
+                    }
+                    // Combine insertion(s) at the start of another edit so
+                    // the result is unambiguous to clients applying LSP edits.
+                    if last.range.is_empty() && last.range.start() == edit.range.start() {
+                        last.range = edit.range;
+                        last.new_text.push_str(&edit.new_text);
+                        continue;
+                    }
+                }
             }
-            *end = edit.range.end();
             kept.push((file_id, edit));
         }
         self.edits = kept;
         let mut change = crate::assists::group_edits(self.edits);
         change.file_creates = self.creates;
         change.file_renames = self.renames;
-        change
+        Ok(change)
     }
 }
 
@@ -1930,7 +1941,7 @@ fn static_member_edit(
         &mut builder,
         &mut warnings,
     );
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 trait SourceInterface {
@@ -2269,25 +2280,16 @@ fn rewrite_type_refs(
                     .is_some_and(|name| name.syntax().text_range() == reference.range)
             })
         {
-            let mut outer = segment.clone();
-            while let Some(parent) = outer.syntax().parent() {
-                match ast::ClassType::cast(parent) {
-                    Some(next) => outer = next,
-                    None => break,
-                }
-            }
-            let type_args = segment
-                .type_arg_list()
-                .map(|list| list.syntax().text().to_string())
-                .unwrap_or_default();
-            let suffix = &text[usize::from(segment.syntax().text_range().end())
-                ..usize::from(outer.syntax().text_range().end())];
+            // Replace only the qualification and moved name. Type arguments
+            // and following member-type segments are already correct text,
+            // and may themselves contain references that also need rewriting
+            // (for example Outer<Outer<String>>).
             builder.add(
                 db,
                 file,
                 TextEdit::replace(
-                    outer.syntax().text_range(),
-                    format!("{dest_expr}{type_args}{suffix}"),
+                    TextRange::new(segment.syntax().text_range().start(), reference.range.end()),
+                    dest_expr.clone(),
                 ),
             );
             replaced = true;
@@ -2489,7 +2491,7 @@ fn type_to_class_edit(
         &mut builder,
         &mut warnings,
     )?;
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 fn check_outer_instance_refs(
@@ -2867,7 +2869,7 @@ fn type_to_new_file_edit(
         &mut builder,
         &mut warnings,
     )?;
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -4235,7 +4237,7 @@ fn instance_method_edit(
             ));
         }
     }
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 fn paren_inner(list: &SyntaxNode) -> Option<TextRange> {
@@ -4329,5 +4331,74 @@ pub(crate) fn move_edit(
             "Unknown move destination kind `{}`",
             other
         ))),
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    fn edit(start: u32, end: u32, text: &str) -> TextEdit {
+        TextEdit::replace(
+            TextRange::new(TextSize::from(start), TextSize::from(end)),
+            text,
+        )
+    }
+
+    #[test]
+    fn builder_rejects_conflicting_move_edits_atomically() {
+        let file = crate::FileId(0);
+        for (first, second) in [
+            (edit(2, 8, "outer"), edit(4, 6, "inner")),
+            (edit(2, 6, "a"), edit(4, 8, "b")),
+            (edit(2, 6, "a"), edit(2, 6, "b")),
+            (edit(2, 8, "a"), edit(4, 4, "insert")),
+        ] {
+            let builder = Builder {
+                edits: vec![(file, first), (file, second)],
+                creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+                renames: vec![(file, "Moved.java".into())],
+            };
+            assert!(builder.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn builder_keeps_boundary_inserts_deduplicates_and_preserves_operation_order() {
+        let file = crate::FileId(0);
+        let other = crate::FileId(1);
+        let builder = Builder {
+            edits: vec![
+                (file, edit(2, 6, "replacement")),
+                (file, edit(2, 2, "first")),
+                (file, edit(2, 2, "second")),
+                (file, edit(2, 2, "first")), // duplicate from another reference
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 8, "adjacent")),
+                (other, edit(2, 6, "separate")),
+            ],
+            creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+            renames: vec![(other, "Moved.java".into())],
+        };
+        let change = builder.finish().unwrap();
+        assert_eq!(
+            change.edits,
+            vec![
+                (
+                    file,
+                    vec![
+                        edit(2, 6, "firstsecondreplacement"),
+                        edit(6, 8, "suffixadjacent")
+                    ]
+                ),
+                (other, vec![edit(2, 6, "separate")]),
+            ]
+        );
+        assert_eq!(
+            change.file_creates,
+            vec![(file, "Other.java".to_owned(), "class Other {}".to_owned())]
+        );
+        assert_eq!(change.file_renames, vec![(other, "Moved.java".to_owned())]);
     }
 }

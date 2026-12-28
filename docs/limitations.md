@@ -80,7 +80,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
     unresolved references are not a proof that every remaining access is safe.
   - Static-member moves add ordinary imports only for rewritten class-qualified references;
     existing imports that become unused are not automatically cleaned up.
-  - `Builder::finish` drops overlapping edits silently.
+  - Compatible nested type-reference and boundary insertion edits are preserved. A checked Move
+    refuses genuine conflicting text edits atomically instead of returning a partial move.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
     of applying a wrong edit.
