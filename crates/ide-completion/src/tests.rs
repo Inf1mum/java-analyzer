@@ -1,3 +1,4 @@
+use base_db::WindowScope;
 use test_fixture::{fixture, fixture_with_level};
 
 use ide_db::SymbolKind;
@@ -7,14 +8,28 @@ use crate::{completions, CompletionConfig, CompletionItem, CompletionItemKind};
 fn complete(text: &str) -> Vec<CompletionItem> {
     let fx = fixture(text);
     let (file, _, offset) = fx.position();
-    completions(&fx.db, file, offset, &CompletionConfig::default()).items
+    completions(
+        &fx.db,
+        file,
+        offset,
+        &CompletionConfig::default(),
+        WindowScope::All,
+    )
+    .items
 }
 
 /// 在语言级别为 `level` 的工程里补全。
 fn complete_at_level(text: &str, level: u32) -> Vec<CompletionItem> {
     let fx = fixture_with_level(text, level);
     let (file, _, offset) = fx.position();
-    completions(&fx.db, file, offset, &CompletionConfig::default()).items
+    completions(
+        &fx.db,
+        file,
+        offset,
+        &CompletionConfig::default(),
+        WindowScope::All,
+    )
+    .items
 }
 
 fn labels(items: &[CompletionItem]) -> Vec<&str> {
@@ -148,7 +163,14 @@ class Child extends Parent<String> implements Source<String> {
         );
     }
     let (file, _, offset) = fx.position();
-    let items = completions(db, file, offset, &CompletionConfig::default()).items;
+    let items = completions(
+        db,
+        file,
+        offset,
+        &CompletionConfig::default(),
+        WindowScope::All,
+    )
+    .items;
     let values: Vec<_> = items.iter().filter(|i| i.label == "getValue").collect();
     assert_eq!(values.len(), 2, "{:?}", labels(&items));
     assert!(values.iter().all(|i| i.detail.as_deref() == Some("String")));
@@ -1709,7 +1731,14 @@ class Main {}
     ws.set_project(db).to(Arc::new(project));
 
     let (file, _, offset) = fx.position();
-    let items = completions(&fx.db, file, offset, &CompletionConfig::default()).items;
+    let items = completions(
+        &fx.db,
+        file,
+        offset,
+        &CompletionConfig::default(),
+        WindowScope::All,
+    )
+    .items;
     let labels = labels(&items);
     assert!(labels.contains(&"example"), "{labels:?}");
     assert!(!labels.contains(&"bbb"), "{labels:?}");
@@ -1919,7 +1948,7 @@ class Main {
         auto_import: false,
         ..CompletionConfig::default()
     };
-    let items = completions(&fx.db, file, offset, &config).items;
+    let items = completions(&fx.db, file, offset, &config, WindowScope::All).items;
     let item = find(&items, "asList");
     assert_eq!(item.additional_edits.len(), 1);
     let edit = &item.additional_edits[0];
@@ -2627,7 +2656,7 @@ class Main {{
     let complete_manual = |text: &str| {
         let fx = fixture(text);
         let (file, _, offset) = fx.position();
-        completions(&fx.db, file, offset, &config).items
+        completions(&fx.db, file, offset, &config, WindowScope::All).items
     };
     let items = complete_manual(&source("void run();"));
     let item = only_anonymous(&items, "qualified");
@@ -2936,7 +2965,7 @@ class Main {
         snippets: false,
         ..CompletionConfig::default()
     };
-    let items = completions(&fx.db, file, offset, &config).items;
+    let items = completions(&fx.db, file, offset, &config, WindowScope::All).items;
     assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
 }
 
@@ -3058,7 +3087,7 @@ fn complete_with(
         ws.set_files(&mut fx.db).to(Arc::new(files));
     }
     let (file, _, offset) = fx.position();
-    completions(&fx.db, file, offset, config).items
+    completions(&fx.db, file, offset, config, WindowScope::All).items
 }
 
 /// 类路径上只有 `types`（二进制名，访问标志）时，在 `text` 的光标处补全。
@@ -3082,7 +3111,7 @@ fn complete_with_types(
     ws.set_class_paths(&mut fx.db)
         .to(Arc::new(base_db::ClassPaths::single(class_path)));
     let (file, _, offset) = fx.position();
-    completions(&fx.db, file, offset, config).items
+    completions(&fx.db, file, offset, config, WindowScope::All).items
 }
 
 const ANNOTATION_FLAGS: u16 = classfile::access::PUBLIC
@@ -3729,7 +3758,7 @@ fn complete_chain_with(body: &str, chain_limit: usize) -> Vec<CompletionItem> {
         chain_limit,
         ..CompletionConfig::default()
     };
-    completions(&fx.db, file, offset, &config).items
+    completions(&fx.db, file, offset, &config, WindowScope::All).items
 }
 
 /// 期望 `String` 时，两跳内到达 `String` 的方法链和字段链都给，整条链作为插入文本。
@@ -3908,7 +3937,7 @@ fn chain_labels(items: &[CompletionItem]) -> Vec<&str> {
 fn completion_list(text: &str, config: &CompletionConfig) -> crate::CompletionList {
     let fx = fixture(text);
     let (file, _, offset) = fx.position();
-    completions(&fx.db, file, offset, config)
+    completions(&fx.db, file, offset, config, WindowScope::All)
 }
 
 /// 链被截断（前缀为空时最多 5 条）时客户端要在前缀变长后重新请求，否则后面才匹配的链出不来。
@@ -4423,7 +4452,7 @@ fn class_literal_is_qualified_without_auto_import() {
         auto_import: false,
         ..CompletionConfig::default()
     };
-    let items = completions(&fx.db, file, offset, &config).items;
+    let items = completions(&fx.db, file, offset, &config, WindowScope::All).items;
     let item = find(&items, "lib.Level.class");
     assert!(item.additional_edits.is_empty());
 }

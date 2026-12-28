@@ -162,6 +162,80 @@ pub struct LoadedProject {
     requested_jdk: Option<u32>,
     /// 各组工作区根用的 JDK（见 [`assign_platforms`]）
     pub platforms: PlatformPlan,
+    /// 各个打开的根带来的模块
+    pub root_modules: RootModules,
+}
+
+/// 每个打开的根带来哪些模块。由导入的结果决定，不看目录：聚合的模块可以在根外面，根里面也可以有
+/// 只在别的窗口打开的工程。
+#[derive(Debug, Clone, Default)]
+pub struct RootModules {
+    /// 打开的根 → 在它下面找到的各个工程（导入的下标）
+    projects: FxHashMap<PathBuf, Vec<usize>>,
+    /// 工程 → 只打开它一个时补进来的兄弟模块（都是导入的下标）
+    siblings: FxHashMap<usize, Vec<usize>>,
+    imports: Vec<ImportedProject>,
+    /// 导入时的 [`LoadOptions::excluded_folders`]
+    excluded: Vec<PathBuf>,
+}
+
+/// 一次导入单独的结果。合并、链接之后的图里分不出来：重复的模块只留第一份，依赖的 jar 可能换成了
+/// 别的窗口打开的模块。
+#[derive(Debug, Clone, Default)]
+pub struct ImportedProject {
+    root: PathBuf,
+    /// 合并后的编号，包括因为重复没有留下的那些（记的是留下的那个）
+    pub modules: Vec<base_db::ModuleId>,
+    pub libraries: Vec<LibraryId>,
+    /// 它的源码根里、文件可能归了别的导入的那个模块的目录
+    pub shared_roots: Vec<(base_db::ModuleId, PathBuf)>,
+}
+
+impl RootModules {
+    /// 打开了 `roots` 的窗口的各次导入。
+    fn imports_of(&self, roots: &[PathBuf]) -> Vec<usize> {
+        let mut imports: Vec<usize> = roots
+            .iter()
+            .filter_map(|root| self.projects.get(root))
+            .flatten()
+            .copied()
+            .collect();
+        imports.sort_unstable();
+        imports.dedup();
+        if let [only] = imports[..] {
+            imports.extend(self.siblings.get(&only).into_iter().flatten());
+        }
+        imports
+    }
+
+    /// 打开了 `roots` 的窗口只有一个工程，它有兄弟模块还没有导入。兄弟模块都导入过时记下来就行。
+    pub fn lacks_siblings(&mut self, roots: &[PathBuf]) -> bool {
+        let [only] = self.imports_of(roots)[..] else {
+            return false;
+        };
+        if self.siblings.contains_key(&only) {
+            return false;
+        }
+        let siblings =
+            sibling_projects(&self.imports[only].root, roots, &self.excluded).into_iter();
+        let imported = |root| self.imports.iter().position(|import| import.root == root);
+        let siblings: Option<Vec<usize>> = siblings.map(imported).collect();
+        let lacks = siblings.is_none();
+        if let Some(mut siblings) = siblings {
+            siblings.retain(|sibling| *sibling != only);
+            self.siblings.insert(only, siblings);
+        }
+        lacks
+    }
+
+    /// 打开了 `roots` 的窗口自己的工程。还没有导入的根没有工程。
+    pub fn projects_of<'a>(
+        &'a self,
+        roots: &[PathBuf],
+    ) -> impl Iterator<Item = &'a ImportedProject> + 'a {
+        let imports = self.imports_of(roots).into_iter();
+        imports.map(|import| &self.imports[import])
+    }
 }
 
 /// 没有显式配置 JDK 时按什么版本挑：Maven toolchain 写了版本就用它，否则取各模块语言级别
@@ -775,6 +849,7 @@ fn load_root(
         versions,
         requested_jdk,
         platforms: PlatformPlan::default(),
+        root_modules: RootModules::default(),
     }
 }
 
@@ -864,7 +939,11 @@ fn subdirs_to_scan(dir: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 工作区根的 [`LoadOptions::excluded_folders`]，原样的和规范化过的写法都有。
 pub fn excluded_folders(roots: &[PathBuf], options: &LoadOptions) -> Vec<PathBuf> {
-    let folders = options.excluded_folders.iter();
+    excluded_dirs(roots, &options.excluded_folders)
+}
+
+fn excluded_dirs(roots: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
+    let folders = excluded.iter();
     let mut folders: Vec<PathBuf> = folders
         .flat_map(|dir| roots.iter().map(move |root| root.join(dir)))
         .flat_map(|dir| [real_path(&dir), dir])
@@ -892,28 +971,29 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
     load_window_projects(std::slice::from_ref(&roots.to_vec()), options)
 }
 
-/// 一个窗口打开的目录里的各个工程。
-fn discover_window_roots(roots: &[PathBuf], options: &LoadOptions) -> Vec<PathBuf> {
-    let mut expanded = Vec::new();
-    let excluded = excluded_folders(roots, options);
-    for root in roots {
-        let mut discovered = Vec::new();
-        // shortcut: 只找四层目录以内的工程，更深的工程需要显式打开。
-        discover_build_roots(root, 4, &excluded, &mut discovered);
-        if discovered.is_empty() {
-            discovered.push(root.clone());
-        }
-        discovered.sort();
-        for project in discovered {
-            if !expanded.contains(&project) {
-                expanded.push(project);
-            }
-        }
+/// 打开的目录 `root` 里的各个工程。
+fn discover_opened_root(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    let mut discovered = Vec::new();
+    // shortcut: 只找四层目录以内的工程，更深的工程需要显式打开。
+    discover_build_roots(root, 4, excluded, &mut discovered);
+    if discovered.is_empty() {
+        discovered.push(root.to_path_buf());
     }
-    expanded
+    discovered.sort();
+    discovered
 }
 
-/// 各个窗口打开的工程根，用来判断两个目录是不是在同一个窗口里打开的。
+/// 打开了 `opened` 的窗口只有 `project` 一个工程时补进来的兄弟模块。
+fn sibling_projects(project: &Path, opened: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
+    let mut excluded = excluded_dirs(opened, excluded);
+    if !excluded.is_empty() {
+        let real = real_path(project);
+        excluded.retain(|dir| !real.starts_with(dir));
+    }
+    maven::sibling_reactor_roots(project, &excluded)
+}
+
+/// 各个窗口打开的目录和里面的工程（包括补进来的兄弟模块）。
 struct WindowRoots {
     projects: Vec<Vec<PathBuf>>,
     /// The folders opened in each window
@@ -921,25 +1001,6 @@ struct WindowRoots {
 }
 
 impl WindowRoots {
-    /// 打开了 `dir` 的窗口。目录不在任何一个根下面时（聚合模块可以在工程根之外）算作每个窗口都有。
-    fn windows_of(&self, dir: &Path) -> Vec<usize> {
-        if self.projects.len() == 1 {
-            return vec![0];
-        }
-        let owners: Vec<usize> = (0..self.projects.len())
-            .filter(|&window| {
-                self.projects[window]
-                    .iter()
-                    .any(|root| dir.starts_with(root))
-            })
-            .collect();
-        if owners.is_empty() {
-            (0..self.projects.len()).collect()
-        } else {
-            owners
-        }
-    }
-
     /// The windows that have `root` as a project, each with the innermost folder opened there that
     /// contains it.
     fn homes(&self, root: &Path) -> Vec<(usize, PathBuf)> {
@@ -963,47 +1024,63 @@ fn share_window(a: &[usize], b: &[usize]) -> bool {
 /// 只有同一个窗口打开的工程才按坐标链接：另一个窗口里的可能是别的版本，链接过去会对正确的代码
 /// 报错。每个窗口的工程和它单独打开时一样。
 pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> LoadedProject {
+    fn position(expanded: &mut Vec<PathBuf>, project: PathBuf) -> usize {
+        let known = expanded.iter().position(|root| *root == project);
+        known.unwrap_or_else(|| {
+            expanded.push(project);
+            expanded.len() - 1
+        })
+    }
+    let mut root_modules = RootModules {
+        excluded: options.excluded_folders.clone(),
+        ..RootModules::default()
+    };
     let mut expanded: Vec<PathBuf> = Vec::new();
-    let mut siblings: Vec<PathBuf> = Vec::new();
-    let folders = windows.to_vec();
-    let mut windows: Vec<Vec<PathBuf>> = windows.to_vec();
-    for window in &mut windows {
-        let mut own = discover_window_roots(window, options);
-        for root in &own {
-            if !expanded.contains(root) {
-                expanded.push(root.clone());
-            }
-        }
-        // 单根打开一个 Maven 模块时，把本地父 POM 聚合的其他模块、或同一父目录下共享同一 parent 坐标的
-        // 兄弟模块也补成根：
-        // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
-        // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
-        if own.len() == 1 {
-            let excluded: Vec<PathBuf> = excluded_folders(window, options)
-                .into_iter()
-                .filter(|dir| !real_path(&own[0]).starts_with(dir))
+    for root in windows.iter().flatten() {
+        if !root_modules.projects.contains_key(root) {
+            let opened: Vec<PathBuf> = windows
+                .iter()
+                .filter(|window| window.contains(root))
+                .flatten()
+                .cloned()
                 .collect();
-            for sibling in maven::sibling_reactor_roots(&own[0], &excluded) {
-                if !own.contains(&sibling) {
-                    siblings.push(sibling.clone());
-                    own.push(sibling);
-                }
-            }
+            let excluded = excluded_folders(&opened, options);
+            let discovered = discover_opened_root(root, &excluded).into_iter();
+            let projects = discovered.map(|project| position(&mut expanded, project));
+            let projects = projects.collect();
+            root_modules.projects.insert(root.clone(), projects);
         }
-        // 模块的目录是规范化过的，按目录判断属于哪个窗口时两种写法都认
-        let real: Vec<PathBuf> = own.iter().map(|root| real_path(root)).collect();
-        own.extend(real);
-        *window = own;
     }
     let opened = expanded.len();
-    for sibling in siblings {
-        if !expanded.contains(&sibling) {
-            expanded.push(sibling);
+    // 单根打开一个 Maven 模块时，把本地父 POM 聚合的其他模块、或同一父目录下共享同一 parent 坐标的
+    // 兄弟模块也补成根：
+    // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
+    // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
+    for window in windows {
+        let [only] = root_modules.imports_of(window)[..] else {
+            continue;
+        };
+        if root_modules.siblings.contains_key(&only) {
+            continue;
         }
+        let siblings = sibling_projects(&expanded[only], window, &options.excluded_folders);
+        let siblings = siblings.into_iter();
+        let siblings = siblings.map(|sibling| position(&mut expanded, sibling));
+        let siblings = siblings.filter(|sibling| *sibling != only).collect();
+        root_modules.siblings.insert(only, siblings);
     }
-    let windows = WindowRoots {
-        projects: windows,
-        folders,
+    let window_roots = WindowRoots {
+        projects: windows
+            .iter()
+            .map(|window| {
+                let imports = root_modules.imports_of(window).into_iter();
+                let own: Vec<PathBuf> = imports.map(|i| expanded[i].clone()).collect();
+                // 两个窗口可以用不同的写法打开同一个目录
+                let real: Vec<PathBuf> = own.iter().map(|root| real_path(root)).collect();
+                own.into_iter().chain(real).collect()
+            })
+            .collect(),
+        folders: windows.to_vec(),
     };
     let roots = &expanded;
     // Maven 的设置和 JDK 一样整个工作区共用：取第一个在 `java-analyzer.toml` 里写了 `[maven]` 的根
@@ -1013,7 +1090,8 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
             .find_map(|root| configured_maven_setup(root))
             .unwrap_or_default(),
     );
-    let (mut merged, imports) = load_and_merge(roots, options, &windows);
+    let (mut merged, imports) = load_and_merge(roots, options, &window_roots);
+    root_modules.imports = imported_projects(&imports);
     if roots.len() > 1 {
         let configured_jdk = roots.iter().find_map(|root| {
             let mut ignored = Vec::new();
@@ -1052,12 +1130,16 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
             })
             .collect();
         coordinates.extend(merged.coordinates.iter().cloned());
-        let module_windows: Vec<Vec<usize>> = merged
-            .graph
-            .modules
-            .iter()
-            .map(|module| windows.windows_of(&module.root))
-            .collect();
+        let mut module_windows = vec![Vec::new(); merged.graph.modules.len()];
+        let mut root_windows = vec![Vec::new(); roots.len()];
+        for (window, own) in windows.iter().enumerate() {
+            for module in root_modules.projects_of(own).flat_map(|p| &p.modules) {
+                module_windows[module.0 as usize].push(window);
+            }
+            for import in root_modules.imports_of(own) {
+                root_windows[import].push(window);
+            }
+        }
         link_modules_by_coordinates(
             &mut merged.graph,
             &coordinates,
@@ -1067,17 +1149,14 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
         );
         // 补进来的兄弟模块是打开的那个工程的一部分，不分组
         if !configured && opened > 1 {
-            merged.platforms = {
-                let root_windows: Vec<Vec<usize>> =
-                    roots.iter().map(|root| windows.windows_of(root)).collect();
-                assign_platforms(&merged.graph, &imports, &root_windows)
-            };
+            merged.platforms = assign_platforms(&merged.graph, &imports, &root_windows);
         }
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
     let notes = std::mem::take(&mut merged.maven_notes);
     merged.messages.extend(notes.into_messages());
     merged.messages = maven::distinct(merged.messages);
+    merged.root_modules = root_modules;
     merged
 }
 
@@ -1090,6 +1169,10 @@ struct RootImport {
     api_release: Option<Option<u32>>,
     /// 合并后的模块编号
     modules: Range<usize>,
+    /// 还没有算 `shared_roots`
+    project: ImportedProject,
+    /// `project.modules` 的下标和那个模块的源码根
+    source_roots: Vec<(usize, PathBuf)>,
     /// 各模块的根目录和源码根
     dirs: Vec<PathBuf>,
     /// 模块的坐标；导入器没有报告坐标的模块只有目录，坐标在它的 pom 里
@@ -1102,13 +1185,31 @@ struct RootImport {
 }
 
 impl RootImport {
-    fn new(project: &LoadedProject) -> RootImport {
+    fn new(root: &Path, project: &LoadedProject) -> RootImport {
         let graph = &project.graph;
         RootImport {
             jdk: graph.jdk.clone(),
             requested_jdk: project.requested_jdk,
             api_release: graph.modules.first().map(|_| graph.api_release()),
             modules: 0..graph.modules.len(),
+            project: ImportedProject {
+                root: root.to_path_buf(),
+                modules: (0..graph.modules.len() as u32)
+                    .map(base_db::ModuleId)
+                    .collect(),
+                libraries: (0..graph.libraries.len() as u32).map(LibraryId).collect(),
+                shared_roots: Vec::new(),
+            },
+            source_roots: graph
+                .modules
+                .iter()
+                .enumerate()
+                .flat_map(|(i, m)| {
+                    m.source_roots
+                        .iter()
+                        .map(move |root| (i, root.path.clone()))
+                })
+                .collect(),
             dirs: graph
                 .modules
                 .iter()
@@ -1149,6 +1250,49 @@ impl RootImport {
                 .collect(),
         }
     }
+}
+
+fn imported_projects(imports: &[RootImport]) -> Vec<ImportedProject> {
+    let mut projects: Vec<_> = imports
+        .iter()
+        .map(|import| import.project.clone())
+        .collect();
+    if let [_] = imports {
+        return projects;
+    }
+    // 同一个目录只读一次，文件归最深的那个源码根的模块：按规范路径找相同的、一个在另一个里面的
+    let source_roots: Vec<(usize, base_db::ModuleId, &PathBuf, PathBuf)> = imports
+        .iter()
+        .enumerate()
+        .flat_map(|(import, setup)| {
+            let roots = setup.source_roots.iter();
+            roots.map(move |(module, dir)| {
+                (import, setup.project.modules[*module], dir, real_path(dir))
+            })
+        })
+        .collect();
+    let mut by_path: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (i, (.., real)) in source_roots.iter().enumerate() {
+        by_path.entry(real).or_default().push(i);
+    }
+    for (import, module, dir, real) in &source_roots {
+        for ancestor in real.ancestors() {
+            for outer in by_path.get(ancestor).into_iter().flatten() {
+                let (outer_import, outer_module, outer_dir, _) = &source_roots[*outer];
+                if outer_import == import || outer_module == module {
+                    continue;
+                }
+                // 文件的路径可能是从任何一个源码根走进去的
+                let inside = real.strip_prefix(ancestor).unwrap_or(Path::new(""));
+                let dirs = [dir.to_path_buf(), outer_dir.join(inside)];
+                let shared = &mut projects[*import].shared_roots;
+                shared.extend(dirs.map(|dir| (*outer_module, dir)));
+                let shared = &mut projects[*outer_import].shared_roots;
+                shared.push((*module, dir.to_path_buf()));
+            }
+        }
+    }
+    projects
 }
 
 /// 没有显式配置 JDK 的多根工作区：互不相关的根各用各的 JDK。
@@ -1434,14 +1578,15 @@ fn load_and_merge(
             versions: FxHashMap::default(),
             requested_jdk: None,
             platforms: PlatformPlan::default(),
+            root_modules: RootModules::default(),
         };
         return (empty, Vec::new());
     };
-    let mut imports = vec![RootImport::new(&merged)];
+    let mut imports = vec![RootImport::new(&roots[0], &merged)];
     // 只有一个根时不用建
     let mut paths = None;
-    for project in loaded {
-        let mut import = RootImport::new(&project);
+    for (root, project) in roots[1..].iter().zip(loaded) {
+        let mut import = RootImport::new(root, &project);
         let module_offset = merged.graph.modules.len();
         let module_roots: Vec<PathBuf> = project
             .graph
@@ -1450,7 +1595,8 @@ fn load_and_merge(
             .map(|m| m.root.clone())
             .collect();
         let paths = paths.get_or_insert_with(|| MergedPaths::new(&merged.graph));
-        merge_graph(&mut merged.graph, paths, project.graph);
+        let merged_ids = merge_graph(&mut merged.graph, paths, project.graph);
+        (import.project.modules, import.project.libraries) = merged_ids;
         import.modules = module_offset..merged.graph.modules.len();
         imports.push(import);
         // 模块编号顺延；嵌套的根里被跳过的重复模块不再记
@@ -1526,8 +1672,12 @@ impl MergedPaths {
     }
 }
 
-/// `paths` 是 `into` 的编号，合并时一起更新
-fn merge_graph(into: &mut ProjectGraph, paths: &mut MergedPaths, other: ProjectGraph) {
+/// `paths` 是 `into` 的编号，合并时一起更新。返回 `other` 的各个模块、各个库合并后的编号。
+fn merge_graph(
+    into: &mut ProjectGraph,
+    paths: &mut MergedPaths,
+    other: ProjectGraph,
+) -> (Vec<base_db::ModuleId>, Vec<LibraryId>) {
     let module_offset = into.modules.len();
     // 另一张图里的库编号 → 合并后的编号
     let library_map: Vec<LibraryId> = other
@@ -1574,6 +1724,7 @@ fn merge_graph(into: &mut ProjectGraph, paths: &mut MergedPaths, other: ProjectG
     if into.jdk.is_none() {
         into.jdk = other.jdk;
     }
+    (module_map, library_map)
 }
 
 /// 各平台的类路径。只有一个平台时就是 [`build_class_path`]。
@@ -1917,6 +2068,8 @@ mod tests {
             requested_jdk: Some(release),
             api_release: Some(Some(release)),
             modules: module..module + 1,
+            project: ImportedProject::default(),
+            source_roots: Vec::new(),
             dirs: vec![PathBuf::from(dir)],
             coordinates: Vec::new(),
             pom_modules: Vec::new(),
@@ -2520,6 +2673,41 @@ mod tests {
         assert_eq!(module_deps(&separate.graph, "lib"), ["util"]);
         let both = load_window_projects(&[vec![b.clone()], vec![a, b]], &options);
         assert_eq!(module_deps(&both.graph, "app"), ["lib", "util"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 模块属于导入它的根，不看目录：打开在别人目录里的工程，外层单独打开时不会带进来，就不链接
+    #[test]
+    fn nested_projects_link_only_in_the_window_that_imported_them() {
+        let dir = std::env::temp_dir().join(format!("ja-nested-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, body: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = format!(
+                "<project><groupId>ja.test.nested</groupId><version>1</version>{body}</project>"
+            );
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "pom.xml",
+            "<artifactId>outer</artifactId><dependencies><dependency>\
+             <groupId>ja.test.nested</groupId><artifactId>inner</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        // 找工程根时跳过 `src`
+        write("src/it/inner/pom.xml", "<artifactId>inner</artifactId>");
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        let inner = dir.join("src/it/inner");
+        let separate = load_window_projects(&[vec![dir.clone()], vec![inner.clone()]], &options);
+        assert!(module_deps(&separate.graph, "outer").is_empty());
+        let together = load_window_projects(&[vec![dir.clone(), inner]], &options);
+        assert_eq!(module_deps(&together.graph, "outer"), ["inner"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

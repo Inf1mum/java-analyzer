@@ -202,7 +202,7 @@ pub(super) fn completion_hit_rate(
     let start = Instant::now();
 
     for &(file_id, kind) in files.iter().step_by(step).take(max_files) {
-        let Some(original) = host.analysis().file_text(file_id)? else {
+        let Some(original) = host.analysis(ide::WindowScope::All).file_text(file_id)? else {
             continue;
         };
         let path = vfs.file_path(file_id).display().to_string();
@@ -256,7 +256,7 @@ pub(super) fn completion_hit_rate(
                 text.push_str(&original[site.end..]);
                 set_text(host, Arc::from(text.as_str()));
 
-                let analysis = host.analysis();
+                let analysis = host.analysis(ide::WindowScope::All);
                 let position = ide::FilePosition {
                     file_id,
                     offset: syntax::TextSize::from(cursor as u32),

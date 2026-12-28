@@ -90,6 +90,49 @@ Environment variables:
   window. Another window may have a different version of a dependency open; each window sees
   its projects the way it would in a process of its own.
 
+## What each window sees
+All windows share one database, so its files, modules and class path are the union of what
+the windows have open. A request that lists things by name gets the scope of its window
+(`base_db::WindowScope`) and filters by it before cutting the list to its limit:
+
+- A module belongs to the windows whose roots brought it in during the import, wherever its
+  directory is: a module aggregated from `../lib` belongs only to the windows that import it,
+  and a project opened inside another window's folder belongs to the outer window only if the
+  outer import includes it. The same folder open in two windows belongs to both.
+- A source directory belongs to every window with a module that declares it or a directory
+  above it.
+- A file outside every module belongs to the windows whose roots contain it. Any file also
+  belongs to the windows that have it open.
+- A `/path` search combines the routes of interfaces and superclasses from the types of the
+  window only, so another checkout with the same types does not add its routes.
+  This combined list is built per window by the first such search and kept: about 5 MB for a
+  project of 100 modules.
+- Library classes are listed when the jar is on the class path the window has in a process of
+  its own, even if another window has the module that the jar was built from open; and JDK
+  classes when they are in the JDK of one of its modules. Static members of library classes
+  are offered when a file of the window imports the class (or it is a well-known one), and
+  are those of the version the window depends on.
+- The scope changes as soon as a window joins, changes its folders or disconnects, without
+  waiting for the projects to be imported again.
+
+Per window now: `workspace/symbol` (classes, members and `/path` endpoints, sources and
+libraries), completion of types and static members that are not imported yet, the import
+quick fixes, and `workspace/diagnostic` with its 3000-file limit.
+
+Not per window yet; these still see the projects of every window: references, find usages,
+rename and the other refactorings, implementations, subtypes, incoming calls, code lens
+counts, endpoint navigation and hover, Spring beans, events, AOP and configuration keys, the
+`@NullMarked` defaults behind null diagnostics, the resolution of files outside every
+module, and the module graph (`module-info.java`).
+`crates/java-analyzer/src/tests/scope_guard.rs` lists every request, and the enumerations of
+the whole database that it recognises, with their state, and fails when a new one is missing.
+
+One completion result changes on purpose: when a window depends on a module that is not
+installed as a jar and is open only in another window, its classes are no longer offered. A
+process of its own would not find them either.
+
+Without `--shared` a process serves one window and nothing is filtered.
+
 ## Memory and performance
 - A reload that only adds roots, or re-imports the open ones, keeps the analysis database, so
   files that did not change are not parsed and indexed again. Removing a root starts from a
@@ -182,6 +225,25 @@ Environment variables:
   isolated per window. Leftover overlays after a window disconnects are fixed by `open_by`
   ownership cleanup, but sharing unsaved text between live windows remains an
   architectural limitation.
+- Results with the same name and score are ordered by the class path of the whole daemon, so
+  library classes that tie can come in another order than in a process of their own, and at
+  the limit of a list other ones of the tie are cut.
+- When windows have different versions of a jar, the lists take whether a class is public,
+  its kind and its nested classes from the first copy on the class path of the whole daemon.
+  A class that is public only in the later version is not listed, for example. The same goes
+  for a class of another JDK and for imports of a nested class whose outer class has the same
+  name in another window.
+- Names in code are still resolved in the merged project. When another window has a module
+  open together with one it depends on, a class that only the jar of that dependency has, and
+  not its source, is found by `workspace/symbol` but not offered by completion or import
+  fixes.
+- The jars of all projects of a window count together. When its projects use different JDKs
+  and different versions of a jar, and another window uses the one jar on the JDK of the
+  other, members that only the right version has can be missing from static completion.
+- A library source that is still open after its project was removed can be shown for the class
+  of the same name in another window's version of the jar.
+- A window left with, or opened on, a single Maven module whose siblings are not imported
+  yet makes the daemon import the projects once more to find them.
 
 ## Rollback
 Removing `--shared` from the window launch arguments restores the per-window stdio

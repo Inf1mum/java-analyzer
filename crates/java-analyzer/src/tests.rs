@@ -14,6 +14,9 @@ use lsp_server::{Connection, Message, Notification, Request, RequestId, Response
 use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use serde_json::{json, Value};
 
+mod scope_guard;
+mod window_scope;
+
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 轮询异步导入的结果最多等这么久：CI 上并行的测试同时加载 JDK 时，导入会慢得多。
@@ -3410,7 +3413,7 @@ fn new_empty_file_gets_package_and_class() {
 }
 
 /// 只有类名、父类是 `Object` 的最小 class 文件。
-fn class_bytes(name: &str) -> Vec<u8> {
+pub(crate) fn class_bytes(name: &str) -> Vec<u8> {
     fn utf8(bytes: &mut Vec<u8>, text: &str) {
         bytes.push(1);
         bytes.extend((text.len() as u16).to_be_bytes());
@@ -3595,10 +3598,10 @@ fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
         files: vec![(ide::FileId(0), Some(file))],
         ..Default::default()
     });
-    host.analysis().prime_caches().unwrap();
+    host.analysis(ide::WindowScope::All).prime_caches().unwrap();
     assert_eq!(host.raw_database().interner().get("original/Needle"), None);
     let hits = host
-        .analysis()
+        .analysis(ide::WindowScope::All)
         .workspace_symbols_with_library_limit("Needle", 10, 0)
         .unwrap();
     assert_eq!(hits.len(), 1);
@@ -3612,7 +3615,10 @@ fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
                 ..Default::default()
             });
         }
-        let hits = host.analysis().workspace_symbols("Needle", 10).unwrap();
+        let hits = host
+            .analysis(ide::WindowScope::All)
+            .workspace_symbols("Needle", 10)
+            .unwrap();
         assert_eq!(hits.len(), 2);
         let expected = format!("{package}/Needle");
         assert!(hits.iter().any(|hit| {
@@ -12020,7 +12026,7 @@ fn daemon_non_engine_root_removal_reloads_with_engine_config() {
         json!({ "encoding": "GBK" }),
         None,
     );
-    let secondary = daemon.connect_with(
+    let mut secondary = daemon.connect_with(
         &project_b.root,
         json!({}),
         json!({ "encoding": "UTF-8" }),
@@ -12033,7 +12039,7 @@ fn daemon_non_engine_root_removal_reloads_with_engine_config() {
         if workspace_symbol_names(&mut primary, "问候")
             .iter()
             .any(|name| name == "问候")
-            && workspace_symbol_names(&mut primary, "UniqueBClass")
+            && workspace_symbol_names(&mut secondary, "UniqueBClass")
                 .iter()
                 .any(|name| name == "UniqueBClass")
         {
@@ -12047,11 +12053,12 @@ fn daemon_non_engine_root_removal_reloads_with_engine_config() {
     // secondary 断开导致它的根 B 被卸载并重载剩余根；重载必须继续用 primary 引擎的 GBK，
     // 不能用正在离开的 secondary 自己的 UTF-8 配置。
     secondary.shutdown();
+    // primary 本来就看不到 B 的类：看工程模型里还有没有 B
+    let uri = Url::from_file_path(&project_b.root).unwrap();
     let mut reloaded = false;
     for () in polling() {
-        if daemon.clients.lock().unwrap().len() == 1
-            && workspace_symbol_names(&mut primary, "UniqueBClass").is_empty()
-        {
+        let id = primary.send_request("java-analyzer/projectClasspath", json!({ "uri": uri }));
+        if primary.wait_response(&id).error.is_some() {
             reloaded = true;
             break;
         }
