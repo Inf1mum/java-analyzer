@@ -50,9 +50,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   local classes, anonymous creations with a synthetic or unresolved inferred type, or
   creations inside nested class bodies are not yet reported.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
-  fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
-  cover only parameters and return values. For library classes, the checker reads defaults from
-  the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
+  fields and `@Nullable` calls use a heuristic. Source non-array reference fields with resolved
+  JSpecify `@NonNull` or JetBrains `@NotNull` are checked on initialization and simple assignment
+  of definite null values or directly annotated nullable parameters/method results. Binary field
+  contracts, nullable alias provenance, array field/element writes and scope-default field writes
+  are not modeled. Scope defaults are not inherited
+  by overrides and cover only parameters and return values. For library classes, the checker reads
+  defaults from the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
   same container. A try-with-resources resource is checked against `AutoCloseable` when its
   type is a primitive, a known array, a fully resolved class or an in-scope type variable with
   completely resolved upper bounds. Unresolved hierarchies, out-of-scope inferred type variables
