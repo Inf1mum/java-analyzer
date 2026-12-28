@@ -4,7 +4,7 @@
 //! 在假树上判断语法位置；语义信息（类型、作用域）仍然从数据库里的原始文件上取，
 //! 通过文本范围把假树里光标之前的节点对应回原树。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{
     class_data, is_assignable, method_sig, resolve_type_path, BodyId, ClassId, GenericOwner,
     Modifiers, Semantics, Ty, TypeNs, TypeParamId, TypeScope, Wildcard,
@@ -273,6 +273,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) file: SourceFile,
     /// 文件的平台
     pub(crate) platform: hir::Platform,
+    /// 请求的窗口看得到的范围：按名字找没有 import 的候选时用
+    pub(crate) window: WindowScope,
     pub(crate) offset: TextSize,
     pub(crate) original_root: SyntaxNode,
     /// 可见性检查共用的包名，不随候选类型改变。
@@ -380,6 +382,7 @@ impl<'a> CompletionContext<'a> {
         file: SourceFile,
         offset: TextSize,
         config: &'a CompletionConfig,
+        window: WindowScope,
     ) -> Option<CompletionContext<'a>> {
         let platform = hir::Platform::of_file(db, file);
         let text: &'a str = file.text(db);
@@ -531,6 +534,7 @@ impl<'a> CompletionContext<'a> {
             config,
             file,
             platform,
+            window,
             offset,
             original_root,
             package: std::cell::OnceCell::new(),

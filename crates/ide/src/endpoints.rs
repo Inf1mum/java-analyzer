@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, WindowScope};
 use hir::Definition;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -973,8 +973,24 @@ fn may_have_route_annotation(db: &dyn Db, file: SourceFile) -> bool {
 /// 工作区里的全部端点（服务端和客户端）。
 #[salsa::tracked(returns(clone))]
 fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
+    Arc::new(combine_endpoints(db, WindowScope::All))
+}
+
+/// 只用 `scope` 里的类型组合出来的端点：继承关系按简单名连，别的窗口里同名的接口、父类不能连进来。
+/// 搜 `/路径` 时才建。
+#[salsa::tracked]
+fn window_endpoints(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    scope: WindowScope,
+) -> Arc<Vec<Endpoint>> {
+    Arc::new(combine_endpoints(db, scope))
+}
+
+fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
     let files = workspace(db).files(db);
-    let workspace_files = files.workspace_files();
+    let mut workspace_files = files.workspace_files();
+    workspace_files.retain(|(file_id, _)| scope.has_file(db, *file_id));
     let mut res = Vec::new();
     let mut contracts_possible = false;
     for &(file_id, file) in &workspace_files {
@@ -1009,22 +1025,30 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
         }
         contract_endpoints(&shapes, &mut res);
     }
-    Arc::new(res)
+    res
 }
 
-/// 工作区里的全部服务端端点。
-pub(crate) fn endpoints(db: &dyn Db) -> Vec<NavigationTarget> {
-    workspace_endpoints(db)
-        .iter()
-        .filter(|e| !e.is_client())
+/// `scope` 里的全部服务端端点。
+pub(crate) fn endpoints(db: &dyn Db, scope: WindowScope) -> Vec<NavigationTarget> {
+    let all = match scope {
+        WindowScope::All => workspace_endpoints(db),
+        _ => window_endpoints(db, workspace(db), scope).clone(),
+    };
+    all.iter()
+        .filter(|e| !e.is_client() && scope.has_file(db, e.file_id))
         .map(Endpoint::to_nav)
         .collect()
 }
 
 /// 按路径（或 `GET /path`）搜索服务端端点。
-pub(crate) fn search(db: &dyn Db, query: &str, limit: usize) -> Vec<NavigationTarget> {
+pub(crate) fn search(
+    db: &dyn Db,
+    scope: WindowScope,
+    query: &str,
+    limit: usize,
+) -> Vec<NavigationTarget> {
     let needle = query.trim().to_lowercase();
-    let mut found: Vec<NavigationTarget> = endpoints(db)
+    let mut found: Vec<NavigationTarget> = endpoints(db, scope)
         .into_iter()
         .filter(|endpoint| endpoint.name.to_lowercase().contains(&needle))
         .collect();
