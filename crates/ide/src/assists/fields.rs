@@ -198,7 +198,7 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     } else {
         None
     };
-    let references = find_references(db, &Definition::Field(field));
+    let references = find_references(db, ctx.window, &Definition::Field(field));
     let decl_text: &str = decl_file.text(db);
     let mut edits: Vec<(FileId, TextEdit)> = vec![(
         decl_file_id,
