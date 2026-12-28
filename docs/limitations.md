@@ -204,9 +204,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Branching constructor arguments can be recovered when their evaluation order fits a single
   initial `this(...)` or `super(...)` call. Pre-constructor local updates or complex control flow
   that cannot be represented safely still fall back to a stub.
-- **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
-  code fragments support partially sized arrays but assign only to their own declared variables
-  (not array elements or fields). Evaluation invokes methods only on threads
+- **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes.
+  Lexical unqualified superclass field reads are supported for accessible class fields; qualified
+  `super` field access, private superclass fields and interface field lookup through `super` remain
+  unsupported. Direct superclass field writes are not supported. Code fragments support partially
+  sized arrays but assign only to their own declared variables (not array elements or fields).
+  Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections and maps normally expand into logical elements or entries;
