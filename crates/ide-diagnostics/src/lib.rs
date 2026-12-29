@@ -25734,6 +25734,111 @@ class Main {
             "{diags:?}"
         );
     }
+    /// The poly-expression wrappers extend to switch expressions (JLS 15.28) and nested
+    /// conditionals: javac types every result expression of a switch argument and every
+    /// reference arm of a conditional argument against the target, so their generic
+    /// invocations join the enclosing call's inference like the bare and flat-wrapper
+    /// shapes do. The first pass pinned the operand standalone (`E = Integer` from `-1`)
+    /// and reported a false argument-mismatch on code javac compiles. Shapes javac
+    /// rejects keep their report: a switch whose rule provides neither a value nor a
+    /// throw (an empty rule body, a switch without any result expression), a rule body
+    /// with an anonymous class, and a conditional arm that fixes the inference.
+    #[test]
+    fn inapplicable_call_adapts_switch_and_nested_conditional_arguments() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+class Drop {
+    static <T, R extends Collection<T>> R drop(T[] array, int count, R target) { return target; }
+}
+
+class Lists {
+    static <E> List<E> with(E... es) { return null; }
+}
+
+class Main {
+    static Object[] objs() { return null; }
+    static int sel() { return 1; }
+    static Object any() { return null; }
+    Object switchArrow() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> null; });
+    }
+    Object switchOfArms() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> List.of(1); default -> List.of(2); });
+    }
+    Object switchParenthesized() {
+        return Drop.drop(objs(), 5, (switch (sel()) { case 1 -> List.of(1); default -> null; }));
+    }
+    Object switchYield() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1: yield Lists.with(-1); default: yield null; });
+    }
+    Object switchSharedLabels() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1: case 2: yield Lists.with(-1); default: yield null; });
+    }
+    Object switchThrowArm() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> throw new RuntimeException(); });
+    }
+    Object switchPatternLabel(Object o) {
+        return Drop.drop(objs(), 5, switch (o) { case Integer i -> Lists.with(-1); default -> null; });
+    }
+    Object switchGuardedLabel(Object o) {
+        return Drop.drop(objs(), 5, switch (o) { case Integer i when i > 0 -> Lists.with(-1); default -> null; });
+    }
+    Object switchNestedConditionalArm(boolean flag) {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> (flag ? Lists.with(-1) : null); default -> null; });
+    }
+    Object nestedConditional(boolean a, boolean b) {
+        return Drop.drop(objs(), 5, a ? (b ? Lists.with(-1) : Lists.with(-2)) : null);
+    }
+    Object instanceofPatternConditional(Object o) {
+        return Drop.drop(objs(), 5, o instanceof String s ? Lists.with(-1) : null);
+    }
+    Object badEmptyRuleArm() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> { } });
+    }
+    Object badClassBodyArm() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> new ArrayList<Integer>() { }; });
+    }
+    Object badAllThrow() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> throw new RuntimeException(); default -> throw new RuntimeException(); });
+    }
+    void run() {
+        System.out.println(
+            "" + switchArrow() + switchOfArms() + switchParenthesized() + switchYield()
+                + switchSharedLabels() + switchThrowArm() + switchPatternLabel(any())
+                + switchGuardedLabel(any()) + switchNestedConditionalArm(true)
+                + nestedConditional(true, false) + instanceofPatternConditional(any())
+                + badEmptyRuleArm() + badClassBodyArm() + badAllThrow()
+        );
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert_eq!(bad.len(), 2, "{diags:?}");
+        assert!(
+            bad.iter().all(|(_, text)| text.contains("drop")),
+            "{diags:?}"
+        );
+        // the two structurally erroneous switches keep their own report too
+        let invalid_switch: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidSwitch)
+            .collect();
+        assert_eq!(invalid_switch.len(), 2, "{diags:?}");
+    }
     /// A constructor reference pins the enclosing call's own inference variables from
     /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes
     /// `X = String` (the `Blank(String)` constructor is the only candidate the function
