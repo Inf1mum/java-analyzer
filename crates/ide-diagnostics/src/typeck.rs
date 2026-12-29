@@ -1327,6 +1327,30 @@ fn inside_unregistered_anonymous_body(node: &SyntaxNode) -> bool {
     }
 }
 
+/// The superclass of the anonymous class body the node sits in, as the inferred creation
+/// type's class. A protected static member is decided by the enclosing class alone (JLS
+/// 6.6.2 has no receiver rule for static members), and a local or nested class inside the
+/// anonymous body still counts as being within the subclass's body — so the anonymous is a
+/// subclass of this class. The lowering does not register a diamond or qualified anonymous
+/// class, so [`enclosing_classes`] cannot see it; named and local classes in between do not
+/// stop the walk (javac accepts the access from there too).
+fn anonymous_superclass_class(node: &SyntaxNode, result: &InferenceResult) -> Option<ClassId> {
+    let mut current = node.clone();
+    loop {
+        let parent = current.parent()?;
+        let is_class_body = current.kind() == SyntaxKind::CLASS_BODY;
+        current = parent;
+        if !is_class_body {
+            continue;
+        }
+        let Some(new) = ast::NewExpr::cast(current.clone()) else {
+            continue;
+        };
+        let ty = result.type_of(new.syntax().text_range())?;
+        return ty.as_class();
+    }
+}
+
 /// 访问处由内到外的各层类：`from`（最内层），局部类和匿名类，具名类及其外层类。
 fn enclosing_classes(
     db: &dyn Db,
@@ -1507,13 +1531,23 @@ fn member_access(
             continue;
         }
         // 访问处的每一层外层类都算（JLS 6.6.2.1："在子类 S 的类体里"）：匿名类里调用外层子类
-        // 继承来的 protected 方法是可以的
+        // 继承来的 protected 方法是可以的。protected 的静态成员不受接收者规则约束（JLS 6.6.2
+        // 对静态成员没有接收者限制），所在类是不是声明类的子类、或在声明类的包里就够了。所在
+        // 类体是匿名类体时它没有登记成类，enclosing_classes 看不到它 —— 它的父类是写出的那个
+        // 创建类型（推断出的带实参类型也行），匿名类是它的子类，所以补上这条子类关系。匿名类
+        // 自己的包就是访问处已登记的外层类 from 的包，同一包的判断不用父类补。
+        let anonymous_super = if flags.visibility() == Visibility::Protected && flags.is_static() {
+            anonymous_superclass_class(&access, result)
+        } else {
+            None
+        };
         let accessible = enclosing_classes(db, sema, file, &access, from)
             .into_iter()
             .any(|class| match &receiver_ty {
                 Some(receiver) => is_accessible_via(db, flags, declaring, Some(class), receiver),
                 None => is_accessible(db, flags, declaring, Some(class)),
-            });
+            })
+            || anonymous_super.is_some_and(|superclass| is_subclass_of(db, superclass, declaring));
         if accessible {
             continue;
         }

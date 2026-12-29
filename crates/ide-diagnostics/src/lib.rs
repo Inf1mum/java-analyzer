@@ -25662,6 +25662,91 @@ public abstract class Base<T> implements Iterator<T> {
         assert_eq!(inaccessible.len(), 1, "{diags:?}");
         assert!(inaccessible[0].1.contains("allDone"), "{diags:?}");
     }
+    /// A protected STATIC member is decided by the enclosing class alone — JLS 6.6.2's
+    /// receiver rule covers instance fields and methods only, so from a subclass body any
+    /// qualifier works (`Base.CONST`, a subclass's name, a plain simple name). An anonymous
+    /// class body is such a subclass body, including through a local class declared inside
+    /// it. A diamond (or qualified) anonymous class is not registered by the lowering, so
+    /// its superclass is unknown to `enclosing_classes`; the superclass is the written
+    /// creation type, and the anonymous is a subclass of it — the subclass clause of the
+    /// protected check uses it. The anonymous's own package is the enclosing class's
+    /// package (`from`), so the same-package clause must NOT be satisfied through the
+    /// superclass: an unrelated protected static member of another class in the
+    /// superclass's package keeps its report. Written type arguments register the class
+    /// and keep working.
+    #[test]
+    fn protected_static_access_inside_an_unregistered_anonymous_class_is_concluded() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+
+import base.Base;
+import base.Foreign;
+
+class Sub extends Base<String> { }
+
+class Main {
+    Base<String> ok1() {
+        return new Base<>() {
+            @Override
+            public String toString() { return "" + Base.CONST + Sub.CONST; }
+        };
+    }
+    Base<String> ok2() {
+        return new Base<>() {
+            @Override
+            public String toString() {
+                class Local {
+                    int x = Base.CONST;
+                }
+                return "" + new Local().x;
+            }
+        };
+    }
+    Base<String> ok3() {
+        return new Base<String>() {
+            @Override
+            public String toString() { return "" + Base.CONST; }
+        };
+    }
+    int bad1() { return Base.CONST; }
+    int bad2() { return Foreign.SECRET; }
+    Base<String> bad3() {
+        return new Base<>() {
+            @Override
+            public String toString() { return "" + Foreign.SECRET; }
+        };
+    }
+}
+
+//- /base/Base.java
+package base;
+
+public class Base<T> {
+    protected static int CONST = 1;
+}
+
+//- /base/Foreign.java
+package base;
+
+public class Foreign {
+    protected static int SECRET = 2;
+}
+"#,
+        );
+        let inaccessible: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .collect();
+        assert_eq!(inaccessible.len(), 3, "{diags:?}");
+        assert!(
+            inaccessible
+                .iter()
+                .all(|(_, text)| text.contains("CONST") || text.contains("SECRET")),
+            "{diags:?}"
+        );
+    }
 
     /// A poly-expression wrapper around the argument must not stop the adaptation:
     /// parentheses are transparent (`(with(-1))` is a poly expression exactly when its
