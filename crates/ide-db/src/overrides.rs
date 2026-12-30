@@ -169,42 +169,10 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                 }
             }
             let super_sig = method_sig(db, candidate_id);
-            // 经由原始类型继承时（`interface Part extends Node<T>` 不带实参），被覆写方法
-            // 签名里的类类型实参要擦除（JLS §4.8），方法自己的类型参数原样保留（javac
-            // `Types.memberType`）——前提是两个方法的类型参数个数相同且按位置的上界一致：
-            // `<X, Y> m(Object, int, X, Y, C<X, Y>)` 适配之后签名不变，声明在子接口里的
-            // 同签名 default 仍然覆写它；上界不同（`<T extends Number>` 对
-            // `<T extends CharSequence>`）就不是同一个方法，照旧按擦除比较
-            let method_params_aligned = own_generic
-                && src.method.is_some()
-                && candidate.type_params.len() == src.n_type_params
-                && (0..src.n_type_params as u32).all(|i| {
-                    let a = hir::TypeParamId {
-                        owner: GenericOwner::Method(candidate_id),
-                        idx: i,
-                    };
-                    let b = hir::TypeParamId {
-                        owner: GenericOwner::Method(src.method.unwrap()),
-                        idx: i,
-                    };
-                    let (ba, bb) = (hir::type_param_bounds(db, a), hir::type_param_bounds(db, b));
-                    ba.len() == bb.len()
-                        && ba
-                            .iter()
-                            .zip(bb.iter())
-                            .all(|(x, y)| same_ty(db, platform, x, y))
-                });
             let super_params: Vec<Ty> = super_sig
                 .params
                 .iter()
-                .map(|p| {
-                    let substituted = p.subst(&subst);
-                    if erase && !method_params_aligned {
-                        substituted.erasure(db, platform)
-                    } else {
-                        keep_method_params(db, platform, substituted, erase)
-                    }
-                })
+                .map(|p| erase_if(db, platform, p.subst(&subst), erase))
                 .collect();
             if own_unknown || super_params.iter().any(Ty::contains_unknown) {
                 res.undecided = true;
@@ -222,20 +190,37 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                     let erased = sup.erasure(db, platform);
                     !erased.contains_unknown() && same_ty(db, platform, own, &erased)
                 });
-            // 原始类型只擦除泛型类自己的成员（javac `Types.memberType`）：非泛型顶层类的非泛型方法
-            // 经由原始类型继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。
+            // 原始类型只擦除泛型类自己的成员（javac `Types.memberType`）：非泛型类型的方法经由原始类型
+            // 继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。泛型方法还要
+            // 类型参数按位置的上界相同。
             // 只补上覆写关系；返回类型等后续检查仍按擦除后的签名，和以前一样宽松。
-            let unerased =
-                !exact
-                    && !by_erasure
-                    && erase
-                    && !own_generic
-                    && candidate.type_params.is_empty()
-                    && owner_data.type_params.is_empty()
-                    && owner_data.outer.is_none()
-                    && src.params.iter().zip(&super_sig.params).all(|(own, sup)| {
-                        !sup.contains_unknown() && same_ty(db, platform, own, sup)
-                    });
+            let same_bounds = || {
+                let Some(method) = src.method.filter(|_| own_generic) else {
+                    return !own_generic;
+                };
+                (0..src.n_type_params as u32).all(|idx| {
+                    let bounds = |method| {
+                        let owner = GenericOwner::Method(method);
+                        hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
+                    };
+                    let (own, sup) = (bounds(method), bounds(candidate_id));
+                    own.len() == sup.len()
+                        && own
+                            .iter()
+                            .zip(sup.iter())
+                            .all(|(own, sup)| same_ty(db, platform, own, &sup.subst(&subst)))
+                })
+            };
+            let unerased = !exact
+                && !by_erasure
+                && erase
+                && candidate.type_params.len() == src.n_type_params
+                && owner_data.type_params.is_empty()
+                && (owner_data.outer.is_none() || owner_data.is_interface())
+                && src.params.iter().zip(&super_sig.params).all(|(own, sup)| {
+                    !sup.contains_unknown() && same_ty(db, platform, own, &sup.subst(&subst))
+                })
+                && same_bounds();
             if exact || by_erasure || unerased {
                 res.methods.push(OverriddenMethod {
                     method: candidate_id,
@@ -306,47 +291,6 @@ pub fn erase_if(db: &dyn Db, platform: hir::Platform, ty: Ty, erase: bool) -> Ty
         ty.erasure(db, platform)
     } else {
         ty
-    }
-}
-
-/// 经由原始类型继承时被覆写方法的签名适配（JLS §4.8）：类类型参数换成它们的擦除，
-/// 方法自己的类型参数原样保留——`<X, Y> m(Object, int, X, Y, C<X, Y>)` 适配后不变，
-/// `m(List<T>)` 里来自父类型实参的 `T` 才换成上界的擦除。
-fn keep_method_params(db: &dyn Db, platform: hir::Platform, ty: Ty, erase: bool) -> Ty {
-    if !erase {
-        return ty;
-    }
-    match ty {
-        Ty::TypeParam(id) => match id.owner {
-            GenericOwner::Method(_) => ty,
-            GenericOwner::Class(_) => ty.erasure(db, platform),
-        },
-        Ty::Class(id, args) if !args.is_empty() => Ty::Class(
-            id,
-            args.iter()
-                .map(|a| keep_method_params(db, platform, a.clone(), erase))
-                .collect(),
-        ),
-        Ty::Array(element) => Ty::Array(std::sync::Arc::new(keep_method_params(
-            db,
-            platform,
-            (*element).clone(),
-            erase,
-        ))),
-        Ty::Wildcard(Wildcard::Extends(bound)) => Ty::Wildcard(Wildcard::Extends(
-            std::sync::Arc::new(keep_method_params(db, platform, (*bound).clone(), erase)),
-        )),
-        Ty::Wildcard(Wildcard::Super(bound)) => Ty::Wildcard(Wildcard::Super(std::sync::Arc::new(
-            keep_method_params(db, platform, (*bound).clone(), erase),
-        ))),
-        Ty::Wildcard(Wildcard::Capture { upper, lower, id }) => Ty::Wildcard(Wildcard::Capture {
-            upper: std::sync::Arc::new(keep_method_params(db, platform, (*upper).clone(), erase)),
-            lower: lower
-                .as_deref()
-                .map(|l| std::sync::Arc::new(keep_method_params(db, platform, l.clone(), erase))),
-            id,
-        }),
-        other => other,
     }
 }
 

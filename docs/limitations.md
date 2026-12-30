@@ -333,7 +333,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   back to a stub.
   Synchronized returns with primitive or null literals stored in stack temporaries after
   monitor exit can be recovered; unsupported monitor control-flow patterns still fall back.
-- **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes.
+- **Debugger**: does not build the project; evaluation does not support anonymous
+  classes, and supports lambdas and method references only in watches and the debug console.
   Lexical unqualified superclass field reads are supported for accessible class fields. Simple
   qualified `super` field reads in watches and hover also support a proven named enclosing
   instance chain, without invoking methods. Uncertain, local / anonymous or static-enclosing
