@@ -334,6 +334,208 @@ public class Main {
 }
 "#;
 
+// Function breakpoints must stop at method entry, even without source/line metadata.
+#[test]
+fn function_breakpoints_match_overloads_and_late_classes_without_debug_info() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-breakpoints-no-debug");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main implements MainContract {
+    static int value;
+    public void other() {}
+    static void tick(int n) { value += n; }
+    static void tick(String s) { value += s.length(); }
+    static class Nested { static void own() { value += 10; } }
+    public static void main(String[] args) {
+        tick(1); tick("abc"); tick(2); Nested.own();
+        new Main().defaultMethod(); System.out.println(value);
+    }
+}
+interface MainContract {
+    void other();
+    default void defaultMethod() { Main.value += 100; }
+}
+"#,
+    );
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    assert!(Command::new(tool(&jdk, "javac"))
+        .arg("-g:none")
+        .arg("-d")
+        .arg(&out)
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let mut client = Client::start();
+    assert_eq!(client.caps["supportsFunctionBreakpoints"], json!(true));
+    // The list can be sent before launch and must survive VM connection.
+    let set = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints": [
+            {"name": "demo.Main.tick(int)", "hitCondition": "2"},
+            {"name": "demo.Main$Nested.own"},
+            {"name": "demo.MainContract.defaultMethod()"},
+            {"name": "demo.Main.tick", "hitCondition": "3"},
+            {"name": "demo.Main.tick(boolean)"},
+            {"name": "demo.MainContract.other()"},
+            {"name": "demo.Main.noSuchMethod"},
+            {"name": "tick"},
+            {"name": "java.lang.System.nanoTime()"}
+        ]}),
+    );
+    let ids: Vec<i64> = set["breakpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            assert_eq!(b["verified"], json!(false));
+            b["id"].as_i64().unwrap()
+        })
+        .collect();
+    assert_eq!(ids.len(), 9);
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir,
+        "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request("configurationDone", json!({}));
+    for (index, method) in [
+        "demo.Main.tick",
+        "demo.Main$Nested.own",
+        "demo.MainContract.defaultMethod",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let stop = client.wait_event("stopped");
+        assert_eq!(stop["reason"], json!("breakpoint"), "{stop}");
+        let mut hits = stop["hitBreakpointIds"].as_array().unwrap().clone();
+        hits.sort_by_key(|id| id.as_i64().unwrap());
+        let expected = if index == 0 {
+            json!([ids[0], ids[3]])
+        } else {
+            json!([ids[index]])
+        };
+        assert_eq!(json!(hits), expected, "{stop}");
+        let thread = stop["threadId"].as_i64().unwrap();
+        let (_, name, _, _) = client.top_frame(thread);
+        assert_eq!(&name, method);
+        client.request("continue", json!({"threadId":thread}));
+    }
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|line| line.trim() == "116"),
+        "{}",
+        client.output
+    );
+    for id in &ids[..4] {
+        assert!(
+            client.transcript.iter().any(|m| m["event"] == "breakpoint"
+                && m["body"]["breakpoint"]["id"] == json!(id)
+                && m["body"]["breakpoint"]["verified"] == json!(true)),
+            "never verified {id}"
+        );
+    }
+    assert!(!client.transcript.iter().any(|m| m["event"] == "breakpoint"
+        && ids[4..]
+            .iter()
+            .any(|id| m["body"]["breakpoint"]["id"] == json!(id))
+        && m["body"]["breakpoint"]["verified"] == json!(true)));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn function_breakpoints_condition_replacement_and_source_overlap() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-breakpoints-replace");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main {
+    static int sum;
+    static void hit(int n) { sum += n; }
+    static void hit(String s) { sum += s.length(); }
+    public static void main(String[] args) {
+        hit(1); hit(2); hit("abc"); hit(3); hit("abcd");
+        System.out.println(sum);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let first = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Main.hit(int)","condition":"n == 2"}]}),
+    );
+    let first_id = first["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([first_id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main.hit");
+    assert_eq!(client.evaluate(frame, "n"), "2");
+    assert_eq!(client.evaluate(frame, "sum"), "1");
+    let second = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Main.hit(java.lang.String)"}]}),
+    );
+    assert_eq!(second["breakpoints"][0]["verified"], json!(true));
+    let second_id = second["breakpoints"][0]["id"].as_i64().unwrap();
+    // A source breakpoint and function breakpoint at the same code index must
+    // report both IDs, and removing functions must not clear source requests.
+    let line = client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":5}]}),
+    );
+    let source_id = line["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    let mut ids = stop["hitBreakpointIds"].as_array().unwrap().clone();
+    ids.sort_by_key(|x| x.as_i64().unwrap());
+    assert_eq!(
+        ids,
+        json!([second_id, source_id]).as_array().unwrap().clone()
+    );
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "s"), "\"abc\"");
+    client.request("setFunctionBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([source_id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "s"), "\"abcd\"");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|line| line.trim() == "13"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn launch_breakpoints_stepping_variables_and_exceptions() {
     let jdk = require_jdk!();
@@ -4007,6 +4209,59 @@ public class Hot {{
 {extra}}}
 "#
     )
+}
+
+#[test]
+fn function_breakpoint_survives_class_redefinition() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-hotswap");
+    let source = dir.join("src/demo/Hot.java");
+    write(&source, &hot_source(r#""old " + n"#, ""));
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Hot","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let set = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Hot.value(int)"}]}),
+    );
+    let id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    assert_eq!(client.top_frame(thread).1, "demo.Hot.value");
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    std::thread::sleep(Duration::from_millis(50));
+    write(&source, &hot_source(r#""new " + n"#, ""));
+    javac(&jdk, &out, &[&source]);
+    let result = client.request("redefineClasses", json!({}));
+    assert_eq!(
+        result["classes"][0]["status"],
+        json!("redefined"),
+        "{result}"
+    );
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["id"], json!(id));
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Hot.value");
+    let n: i64 = client.evaluate(frame, "n").parse().unwrap();
+    assert!(n >= 1, "{n}");
+    client.request("setFunctionBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_output(&format!("new {n}"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

@@ -16,6 +16,7 @@ mod decompiled;
 mod eval;
 mod evaluator;
 mod fragment;
+mod function_breakpoints;
 mod hibernate;
 mod hotswap;
 mod jdk_value_summaries;

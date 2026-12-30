@@ -350,7 +350,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   UUID and atomic-holder summaries cover only exact bootstrap JDK UUID, AtomicInteger,
   AtomicLong and AtomicBoolean instances with recognized field layouts; subclasses and
   unreadable or unrecognized layouts retain ordinary object labels.
-  Function and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
+  Function breakpoints accept a fully qualified binary class and declared method name (e.g.
+  `pkg.Outer$Inner.run`, or `pkg.Outer$Inner.run(int, java.lang.String[])` to select an overload);
+  native, abstract, and synthetic methods are not supported. Data breakpoints are not supported.
+  JDWP does not say which event a suspension belongs to:
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.
