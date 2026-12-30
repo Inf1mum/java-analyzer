@@ -21,6 +21,7 @@ mod hotswap;
 mod jdk_value_summaries;
 pub mod jdwp;
 mod launch;
+mod local_datetime;
 mod protocol;
 mod session;
 mod sources;
