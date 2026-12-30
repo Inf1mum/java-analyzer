@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::{
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
+    data_breakpoints::DataBreakpoints,
     decompiled::{outermost, Decompiled},
     function_breakpoints::FunctionBreakpoints,
     hotswap::ClassFiles,
@@ -121,7 +122,7 @@ struct Stop {
 impl Stop {
     fn priority(&self) -> u8 {
         match self.reason {
-            "breakpoint" => 3,
+            "breakpoint" | "data breakpoint" => 3,
             "exception" => 2,
             _ => 1,
         }
@@ -228,6 +229,7 @@ pub struct Session {
     pub(crate) sources: SourceLocator,
     pub(crate) breakpoints: BTreeMap<PathBuf, SourceBreakpoints>,
     pub(crate) function_breakpoints: FunctionBreakpoints,
+    pub(crate) data_breakpoints: DataBreakpoints,
     pub(crate) next_breakpoint_id: i64,
     pub(crate) exception_filters: (bool, bool),
     pub(crate) exception_request: Option<i32>,
@@ -292,6 +294,7 @@ impl Session {
             sources: SourceLocator::default(),
             breakpoints: BTreeMap::new(),
             function_breakpoints: FunctionBreakpoints::default(),
+            data_breakpoints: DataBreakpoints::default(),
             next_breakpoint_id: 0,
             exception_filters: (false, false),
             exception_request: None,
@@ -396,6 +399,8 @@ impl Session {
             "configurationDone" => self.configuration_done(),
             "setBreakpoints" => self.set_breakpoints(args),
             "setFunctionBreakpoints" => self.set_function_breakpoints(args),
+            "dataBreakpointInfo" => self.data_breakpoint_info(args),
+            "setDataBreakpoints" => self.set_data_breakpoints(args),
             "setExceptionBreakpoints" => self.set_exception_breakpoints(args),
             "threads" => self.threads(),
             "stackTrace" => self.stack_trace(args),
@@ -451,6 +456,7 @@ impl Session {
             "supportsConfigurationDoneRequest": true,
             "supportsConditionalBreakpoints": true,
             "supportsFunctionBreakpoints": true,
+            "supportsDataBreakpoints": true,
             "supportsHitConditionalBreakpoints": true,
             "supportsLogPoints": true,
             "supportsEvaluateForHovers": true,
@@ -844,6 +850,7 @@ impl Session {
             source.reset();
         }
         self.function_breakpoints.reset();
+        self.data_breakpoints.reset();
         self.exception_request = None;
         for bp in &mut self.exception_breakpoints {
             bp.reset();
@@ -886,10 +893,14 @@ impl Session {
             if stop.as_ref().is_none_or(|s| new.priority() > s.priority()) {
                 *stop = Some(new);
             } else if let Some(current) = stop.as_mut().filter(|current| {
-                current.reason == "breakpoint"
-                    && new.reason == "breakpoint"
+                matches!(current.reason, "breakpoint" | "data breakpoint")
+                    && matches!(new.reason, "breakpoint" | "data breakpoint")
                     && current.thread == new.thread
             }) {
+                if new.reason == "data breakpoint" {
+                    current.reason = new.reason;
+                    current.description = new.description;
+                }
                 for id in new.hit_breakpoints {
                     if !current.hit_breakpoints.contains(&id) {
                         current.hit_breakpoints.push(id);
@@ -908,7 +919,10 @@ impl Session {
             if self.invoking.is_some()
                 && matches!(
                     event,
-                    Event::Breakpoint { .. } | Event::SingleStep { .. } | Event::Exception { .. }
+                    Event::Breakpoint { .. }
+                        | Event::FieldWatchpoint { .. }
+                        | Event::SingleStep { .. }
+                        | Event::Exception { .. }
                 )
             {
                 // 被调用的方法不在过滤的类里时，它的单步事件会用掉单步请求的计数：记下，调用结束后重新安装
@@ -962,6 +976,37 @@ impl Session {
                                 reason: "breakpoint",
                                 thread: *thread,
                                 description: None,
+                                text: None,
+                                hit_breakpoints: vec![hit],
+                            },
+                        );
+                    }
+                }
+                Event::FieldWatchpoint {
+                    request,
+                    thread,
+                    kind,
+                    owner,
+                    field,
+                    object,
+                    ..
+                } => {
+                    if let Some(hit) =
+                        self.on_data_breakpoint(*request, *kind, *thread, *owner, *field, *object)
+                    {
+                        merge(
+                            &mut stop,
+                            Stop {
+                                reason: "data breakpoint",
+                                thread: *thread,
+                                description: Some(
+                                    if *kind == event_kind::FIELD_ACCESS {
+                                        trs!("读取字段", "Field read")
+                                    } else {
+                                        trs!("写入字段", "Field write")
+                                    }
+                                    .to_owned(),
+                                ),
                                 text: None,
                                 hit_breakpoints: vec![hit],
                             },
@@ -1236,6 +1281,7 @@ impl Session {
     }
 
     pub(crate) fn invalidate_handles(&mut self) {
+        self.data_breakpoints.invalidate_issued();
         self.frames.clear();
         self.stacks.clear();
         self.vars.clear();

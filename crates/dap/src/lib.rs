@@ -12,6 +12,7 @@
 mod big_numbers;
 mod breakpoints;
 mod completions;
+mod data_breakpoints;
 mod decompiled;
 mod eval;
 mod evaluator;

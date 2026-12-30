@@ -352,8 +352,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   unreadable or unrecognized layouts retain ordinary object labels.
   Function breakpoints accept a fully qualified binary class and declared method name (e.g.
   `pkg.Outer$Inner.run`, or `pkg.Outer$Inner.run(int, java.lang.String[])` to select an overload);
-  native, abstract, and synthetic methods are not supported. Data breakpoints are not supported.
-  JDWP does not say which event a suspension belongs to:
+  native, abstract, and synthetic methods are not supported.
+  Data breakpoints monitor unambiguous real instance or static
+  fields selected in the variables view, in read, write or read/write modes supported by the
+  target JVM. Instance watchpoints additionally require HotSpot/OpenJDK instance filtering
+  with field-object semantics; other JVMs can still support static watchpoints. They stop before the field access
+  or write; inlined constants, locals, array slots, expressions and collection views
+  cannot be watched, and data breakpoints are not persisted across sessions. JDWP does not say which event a suspension belongs to:
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.

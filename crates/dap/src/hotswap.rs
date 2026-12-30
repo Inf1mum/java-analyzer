@@ -411,6 +411,7 @@ impl Session {
             }
             self.reinstall_breakpoints(&redefined);
             self.reinstall_function_breakpoints(&redefined);
+            self.reinstall_data_breakpoints(&redefined);
         }
         Ok(json!({ "classes": results, "notLoaded": not_loaded }))
     }
