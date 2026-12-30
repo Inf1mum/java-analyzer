@@ -215,6 +215,21 @@ impl Session {
         }
         let class = vm.object_type(id)?;
         let signature = vm.class_signature(class)?;
+        if crate::temporal_values::supports(&signature) {
+            let type_name = signature_to_type_name(&signature);
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::temporal_values::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
+        }
         let type_name = signature_to_type_name(&signature);
         // Local ISO date/time summaries are passive and always retain raw fields.
         if crate::local_datetime::supports(&signature) {
