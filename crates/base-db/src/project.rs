@@ -180,8 +180,8 @@ pub struct ReplacedJar {
     pub jar: Dependency,
     /// 换成的模块
     pub module: ModuleId,
-    /// 工作区里的是另一个版本
-    pub other_version: bool,
+    /// 工作区里的是另一个版本；两边的版本不都知道时为 `None`
+    pub other_version: Option<bool>,
     /// 打开了依赖它的模块的每个编辑器窗口都打开着的模块，同一个模块的各项相同；只有一个窗口时为 `None`
     pub window: Option<Arc<[ModuleId]>>,
 }
@@ -204,8 +204,9 @@ pub struct ModuleData {
     /// 编译时开启了预览特性（`--enable-preview`）
     pub preview: bool,
     pub dependencies: Vec<Dependency>,
-    /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标的模块（两边的版本都要知道）。
-    /// 类型按那个模块的源码解析；这里只用来避免把它没有、jar 里有的类报成不存在
+    /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标的模块。
+    /// 类型按那个模块的源码解析；这里只用来避免把它没有、jar 里有的类报成不存在（两边的版本都要知道），
+    /// 和判断哪些模块可能用到一个类
     pub replaced_jars: Vec<ReplacedJar>,
     /// The jars of the build class path that `dependencies` holds as the module whose build directory
     /// they are in, or not at all. Only for the classes in them that no module compiles, such as a
@@ -291,7 +292,7 @@ impl ProjectGraph {
     /// The artifact of `id` for `user`, which depends on it. None when `user` is built with another version.
     pub fn artifact_for(&self, user: &ModuleData, id: ModuleId) -> Option<&Path> {
         let mut replaced = user.replaced_jars.iter();
-        if replaced.any(|jar| jar.other_version && jar.module == id) {
+        if replaced.any(|jar| jar.other_version == Some(true) && jar.module == id) {
             return None;
         }
         self.modules.get(id.0 as usize)?.artifact.as_deref()

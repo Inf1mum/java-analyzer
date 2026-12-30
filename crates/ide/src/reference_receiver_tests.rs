@@ -17,6 +17,7 @@ fn find(db: &dyn Db, position: FilePosition) -> Vec<ReferenceItem> {
         &UsageCache::default(),
         position,
         false,
+        false,
     )
     .unwrap()
 }
