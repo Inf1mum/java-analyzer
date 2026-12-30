@@ -1758,7 +1758,8 @@ fn is_imported(
 /// 合并后的图里每个库、每个模块的编号，按路径查。逐个比较路径的话，次数是库数的平方
 struct MergedPaths {
     libraries: FxHashMap<PathBuf, u32>,
-    modules: FxHashMap<PathBuf, u32>,
+    /// 手动配置的几个模块可以共用一个根目录
+    modules: FxHashMap<PathBuf, Vec<u32>>,
 }
 
 impl MergedPaths {
@@ -1772,10 +1773,8 @@ impl MergedPaths {
             paths.libraries.entry(lib.jar.clone()).or_insert(idx as u32);
         }
         for (idx, module) in graph.modules.iter().enumerate() {
-            paths
-                .modules
-                .entry(module.root.clone())
-                .or_insert(idx as u32);
+            let same_root = paths.modules.entry(module.root.clone()).or_default();
+            same_root.push(idx as u32);
         }
         paths
     }
@@ -1808,7 +1807,11 @@ fn merge_graph(
         .modules
         .into_iter()
         .map(|module| {
-            if let Some(&idx) = paths.modules.get(&module.root) {
+            // 这张图自己的几个模块可以共用一个根目录，不算重复；有几个可选时取同名的
+            let same_root = paths.modules.entry(module.root.clone()).or_default();
+            let earlier = || same_root.iter().filter(|idx| **idx < module_offset as u32);
+            let same_name = earlier().find(|idx| into.modules[**idx as usize].name == module.name);
+            if let Some(&idx) = same_name.or_else(|| earlier().next()) {
                 let existing = &mut into.modules[idx as usize];
                 if existing.spring_active_profiles != module.spring_active_profiles {
                     existing.spring_active_profiles = None;
@@ -1816,7 +1819,7 @@ fn merge_graph(
                 return base_db::ModuleId(idx);
             }
             let idx = into.modules.len() as u32;
-            paths.modules.insert(module.root.clone(), idx);
+            same_root.push(idx);
             into.modules.push(module);
             base_db::ModuleId(idx)
         })
@@ -2936,6 +2939,23 @@ active_profiles = \"dev\"",
                 dep(DependencyTarget::ModuleTests(base_db::ModuleId(4))),
             ]
         );
+
+        // 共用一个根目录的两个模块都留着；再导入一次时各自对上同名的那个
+        let shared = || {
+            let named = |name: &str| ModuleData {
+                name: name.to_owned(),
+                ..module("/c", Vec::new())
+            };
+            ProjectGraph {
+                modules: vec![named("lib"), named("app")],
+                libraries: Vec::new(),
+                jdk: None,
+            }
+        };
+        let ids = [5, 6].map(base_db::ModuleId);
+        assert_eq!(merge_graph(&mut first, &mut paths, shared()).0, ids);
+        assert_eq!(merge_graph(&mut first, &mut paths, shared()).0, ids);
+        assert_eq!(first.modules.len(), 7);
     }
 
     #[test]
