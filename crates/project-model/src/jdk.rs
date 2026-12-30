@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn sibling_directories_of_a_jdk_home() {
         let root = temp_root("siblings");
-        let jdk8 = fake_jdk(&root, "jdk1.8.0_321", "1.8.0_321", true);
+        fake_jdk(&root, "jdk1.8.0_321", "1.8.0_321", true);
         let jdk17 = fake_jdk(&root, "jdk-17.0.12", "17.0.12", true);
         std::fs::create_dir_all(root.join("not-a-jdk")).unwrap();
         let mut siblings = sibling_homes(&jdk17.home);
