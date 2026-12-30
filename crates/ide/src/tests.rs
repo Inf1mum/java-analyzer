@@ -4542,6 +4542,22 @@ fn switch_arrow_keeps_inline_statement_spans_and_combined_null_default() {
     assert!(text.contains("case null, default ->"), "{text}");
 }
 
+/// 只选中空白（一行的缩进、两条语句之间）时没有可以提取的东西，也不能崩溃。
+#[test]
+fn assists_on_a_whitespace_selection() {
+    let source = "class C {\r\n\tvoid f(int a) {\r\n\t\tint b = a + 1;\r\n\t\t\r\n\t}\r\n}\r\n";
+    for needle in ["\t\t", "\r\n\t\t\r\n\t", " ", "\r\n"] {
+        for id in ["extract_variable", "extract_field", "extract_method"] {
+            assert!(
+                assist_on_selection(source, needle, id).is_none(),
+                "{id} {needle:?}"
+            );
+        }
+    }
+    // 表达式两端多选的空白不影响提取
+    assert!(assist_on_selection(source, " a + 1", "extract_variable").is_some());
+}
+
 #[test]
 fn assist_extract_variable_keeps_evaluation_order() {
     let tail = "    static int count;\n    static int first() { count = 1; return 0; }\n    static int second() { return count; }\n    static void use(int a, int b) {}\n    static void use(String a, int b) {}\n}\n";
