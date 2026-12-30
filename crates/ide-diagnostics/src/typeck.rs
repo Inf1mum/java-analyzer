@@ -1334,7 +1334,7 @@ fn class_of_body_scope(
 /// 从里往外走：静态方法、静态初始化块、静态字段初值和静态嵌套类都会切断和外层实例的
 /// 联系；切断之前遇到的类如果是 `target` 或它的子类，它的实例就能当接收者。`None` 表示
 /// 判断不了（不报）。
-fn instance_available(
+pub(crate) fn instance_available(
     db: &dyn Db,
     sema: &Semantics<'_>,
     file: SourceFile,
@@ -1387,7 +1387,7 @@ fn instance_available(
 }
 
 /// 不带限定符的 `this` / `super`：最内层类有实例就能用。
-fn innermost_instance_available(node: &SyntaxNode) -> bool {
+pub(crate) fn innermost_instance_available(node: &SyntaxNode) -> bool {
     for ancestor in node.ancestors().skip(1) {
         match ancestor.kind() {
             SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {

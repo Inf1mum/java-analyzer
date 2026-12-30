@@ -503,6 +503,44 @@ impl Walk<'_, '_> {
         self.state.assigned |= bit;
     }
 
+    /// Do not add a missing-initialization error to a field reference already
+    /// rejected by the static-context rules. Check only would-be diagnostics,
+    /// and use the same receiver proof as that check so an inherited field of
+    /// an anonymous subclass in a static initializer is not mistaken for an
+    /// illegal capture of an enclosing instance.
+    fn read_expr(&mut self, expr: &SyntaxNode, var: (usize, TextRange)) {
+        let (i, range) = var;
+        let bit = 1 << i;
+        if (self.scope | self.locals) & bit != 0 && self.state.assigned & bit == 0 {
+            if let Some((_, is_static)) = self.vars[i].field {
+                let forbidden = match expr.kind() {
+                    SyntaxKind::NAME_EXPR if !is_static => match self.result.resolution(range) {
+                        Some(Resolution::Field(field)) => {
+                            crate::typeck::instance_available(
+                                self.view.db,
+                                &self.view.sema,
+                                self.view.file,
+                                expr,
+                                field.class,
+                                false,
+                            ) == Some(false)
+                        }
+                        _ => false,
+                    },
+                    SyntaxKind::FIELD_ACCESS => {
+                        // var() accepts only an unqualified `this` receiver.
+                        !crate::typeck::innermost_instance_available(expr)
+                    }
+                    _ => false,
+                };
+                if forbidden {
+                    return;
+                }
+            }
+        }
+        self.read(var, Missing::Read);
+    }
+
     fn assign(&mut self, (i, range): (usize, TextRange)) {
         let bit = 1 << i;
         if self.scope & bit == 0 {
@@ -567,12 +605,12 @@ impl Walk<'_, '_> {
             | SyntaxKind::LITERAL => {}
             SyntaxKind::NAME_EXPR => {
                 if let Some(var) = self.var(node) {
-                    self.read(var, Missing::Read);
+                    self.read_expr(node, var);
                 }
             }
             SyntaxKind::FIELD_ACCESS => {
                 if let Some(var) = self.var(node) {
-                    self.read(var, Missing::Read);
+                    self.read_expr(node, var);
                 } else if let Some(receiver) =
                     ast::FieldAccess::cast(node.clone()).and_then(|a| a.receiver())
                 {
@@ -1317,6 +1355,120 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// The compiler treats a definitely failing immediate initializer read as
+    /// recovered outside the anonymous creation as well. Only recover enclosing
+    /// blank-final fields that are still definitely unassigned (a read, not an
+    /// assignment, changed the assigned bit). A conditional read or a deferred
+    /// lambda/method body cannot establish this fact at the creation's exit.
+    fn anonymous_outer_read_recovery(&self, body: &SyntaxNode, entry: State, scope: u64) -> u64 {
+        let range = body.text_range();
+        let candidates = self.state.assigned
+            & self.state.unassigned
+            & !entry.assigned
+            & entry.unassigned
+            & scope
+            & !self.locals;
+        if candidates == 0 || !self.state.alive {
+            return 0;
+        }
+        let immediate = |read: TextRange| {
+            let node = match body.covering_element(read) {
+                syntax::NodeOrToken::Node(node) => Some(node),
+                syntax::NodeOrToken::Token(token) => token.parent(),
+            };
+            node.is_some_and(|node| {
+                node.ancestors()
+                    .take_while(|ancestor| ancestor != body)
+                    .all(|ancestor| {
+                        !matches!(
+                            ancestor.kind(),
+                            SyntaxKind::LAMBDA_EXPR
+                                | SyntaxKind::METHOD_DECL
+                                | SyntaxKind::CONSTRUCTOR_DECL
+                        ) && !ast::TypeDecl::can_cast(ancestor.kind())
+                    })
+            })
+        };
+        let mut recovered = self
+            .found
+            .missing
+            .iter()
+            .filter(|&&(i, read, kind)| {
+                candidates & (1 << i) != 0
+                    && kind == Missing::Read
+                    && range.contains_range(read)
+                    && self.vars[i]
+                        .field
+                        .is_some_and(|(owner, _)| owner != range && owner.contains_range(range))
+                    && immediate(read)
+            })
+            .fold(0, |recovered, &(i, _, _)| recovered | (1 << i));
+        // A qualified illegal assignment is treated as vacuous by this walker:
+        // both assigned and unassigned become set. Unknown same-named references
+        // can do the same. Do not propagate either kind of recovery, even when
+        // a different path contained an actual read. Scan only diagnosed bodies.
+        if recovered == 0 {
+            return 0;
+        }
+        for node in body.descendants() {
+            let target = match node.kind() {
+                SyntaxKind::ASSIGN_EXPR => {
+                    ast::AssignExpr::cast(node.clone()).and_then(|assign| assign.lhs())
+                }
+                SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR
+                    if node.children_with_tokens().any(|token| {
+                        matches!(
+                            token.kind(),
+                            SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                        )
+                    }) =>
+                {
+                    node.children().find_map(ast::Expr::cast)
+                }
+                _ => None,
+            };
+            let name = target
+                .and_then(|target| ast::Expr::cast(strip_parens(target.syntax())))
+                .and_then(|expr| match expr {
+                    ast::Expr::NameExpr(name) => name.name_ref(),
+                    ast::Expr::FieldAccess(access) => access.name_ref(),
+                    _ => None,
+                })
+                .or_else(|| {
+                    ast::NameRef::cast(node)
+                        .filter(|name| self.result.resolution(name.syntax().text_range()).is_none())
+                });
+            let Some(name) = name else {
+                continue;
+            };
+            let key = match self.result.resolution(name.syntax().text_range()) {
+                Some(Resolution::Field(field)) => Some(Key::Field(*field)),
+                Some(Resolution::Local(local)) => Some(Key::Local(*local)),
+                Some(_) => continue,
+                None => None,
+            };
+            match key {
+                Some(key) => {
+                    if let Some(&i) = self.by_key.get(&key) {
+                        recovered &= !(1 << i);
+                    }
+                }
+                None => {
+                    let text = name.text();
+                    for (i, var) in self.vars.iter().enumerate() {
+                        if var.name == text {
+                            recovered &= !(1 << i);
+                        }
+                    }
+                }
+            }
+            if recovered == 0 {
+                break;
+            }
+        }
+        recovered
+    }
+
     fn class(&mut self, body: &SyntaxNode, named: bool) {
         let range = body.text_range();
         // 记录的组件声明在类体前面
@@ -1383,10 +1535,14 @@ impl Walk<'_, '_> {
         let is_record = body
             .parent()
             .is_some_and(|p| p.kind() == SyntaxKind::RECORD_DECL);
+        let mut recovered_outer_reads = 0;
         if !has_constructor && !is_record {
             let state = self.state;
             self.in_constructor = true;
             self.constructor_called(true, range);
+            if !named {
+                recovered_outer_reads = self.anonymous_outer_read_recovery(body, outer, scope);
+            }
             self.check(instance, |var| var.range, Missing::DefaultConstructor);
             self.in_constructor = false;
             self.state = state;
@@ -1416,8 +1572,11 @@ impl Walk<'_, '_> {
             self.state = state;
         }
         (self.scope, self.in_constructor, self.dead) = (scope, in_constructor, dead);
-        // 类体里不能给外面的变量赋值
+        // Class bodies cannot assign enclosing variables. Carry out only the
+        // verified anonymous-initializer read recovery, not assignments, dead
+        // paths or the flow state of deferred bodies.
         self.state = outer;
+        self.state.assigned |= recovered_outer_reads;
         self.class = outer_class;
         self.exits = exits;
     }
