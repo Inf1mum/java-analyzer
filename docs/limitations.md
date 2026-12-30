@@ -45,7 +45,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   compilation scope (main vs test, including their generated sources) count as one javac invocation,
   and files outside any known source root count as one context together. Top-level type declarations in compact source files are checked for duplicate member
   names within their implicit class, as are conflicts with explicit enclosing type declarations.
-  Conflicts with the implicit class's implementation-derived name are not checked.
+  At supported language levels, for a syntactically complete compact source file without a
+  package or module declaration, conflicts with the analyzer's actual implicit class name
+  (the filename-derived name) are checked too. Incomplete compact source syntax retains conservative recovery.
 - **Explicit constructor invocations** must be direct statements of their own constructor body.
   Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
   and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
