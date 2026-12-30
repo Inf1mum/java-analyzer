@@ -161,10 +161,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   are intersected before candidate/primary selection. Unknown values, inherited custom qualifiers,
   fixed or indirect meta-qualifiers, `@AliasFor`, and non-source qualifier metadata are not guessed;
   broader Spring qualifier semantics remain incomplete.
-  YAML supports block syntax and single-line flow mappings with scalar values and nested
-  maps for key navigation and diagnostics. Scalar values use simple decoding, not general YAML
-  type coercion. Anchors, flow sequences, multi-line flow collections and completion inside flow
-  mappings are not supported. Direct scalar keys below concrete source-backed `List<Pojo>` /
+  YAML supports block syntax and single-line flow mappings and sequences with scalar values
+  and nested collections for key navigation and diagnostics. Scalar values use simple decoding,
+  not general YAML type coercion. Anchors, implicit flow-sequence mappings, multi-line flow
+  collections and completion inside flow collections are not supported. Direct scalar keys below concrete source-backed `List<Pojo>` /
   `Map<String, Pojo>` elements can be completed for unambiguous JavaBean setters and plain records.
   Other element types, nested collection-member completion and unknown-key checking remain
   unsupported. Shared HTTP contract and inherited-route type links use
