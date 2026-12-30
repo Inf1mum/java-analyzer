@@ -31,7 +31,9 @@ mod temporal_values;
 pub mod transport;
 mod variables;
 
+mod bounded_text;
 mod optional_summary;
+mod text_builder_summary;
 
 use std::io;
 
