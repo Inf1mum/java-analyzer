@@ -779,6 +779,32 @@ fn will_rename_files_edits_even_with_fully_qualified_references() {
 }
 
 #[test]
+fn escaped_pair_definition_uses_raw_source_range() {
+    let text = r"class Main { int \uD801\uDC00x; int get() { return 𐐀x; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Main.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Main.java");
+    client.open(&url, text);
+    let result = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument":{"uri":url}, "position":position_of(text, "𐐀x", 0, 0)
+        }),
+    );
+    assert_eq!(
+        result,
+        json!([{"uri":url,"range":{
+            "start":position_of(text, r"\uD801", 0, 0),
+            "end":position_of(text, "x;", 0, 1)
+        }}])
+    );
+    client.shutdown();
+}
+
+#[test]
 fn positions_in_closed_files_do_not_count_the_byte_order_mark() {
     const LIB: &str = "package app; public class Lib { public void hi() {} }\n";
     const USE: &str = "package app; import java.util.List; class Use { void m(Lib l) { l.hi(); } }\r\nclass Second { Lib lib; }\r\n";
@@ -9808,6 +9834,46 @@ fn references_locations_are_unchanged_for_classified_field_accesses() {
     let mut expected = vec![(url.to_string(), position_of(foo, "int value;", 0, 4))];
     expected.extend(locations(&without_declaration));
     assert_eq!(locations(&with_declaration), expected, "{with_declaration}");
+    client.shutdown();
+}
+
+#[test]
+fn escaped_pairs_reference_and_rename_ranges() {
+    let decl = "class A { static int 𐐀value; }";
+    let usage = r"class B { int read() { return A.\uD801\uDC00value; } }";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/A.java", decl),
+        ("src/B.java", usage),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let a = project.url("src/A.java");
+    let b = project.url("src/B.java");
+    client.open(&a, decl);
+    client.open(&b, usage);
+    let pos = position_of(decl, "𐐀value", 0, 0);
+    let use_range = json!({"start": position_of(usage, r"\uD801\uDC00value", 0, 0), "end":position_of(usage, ";", 0, 0)});
+    let decl_range = json!({"start":pos, "end":position_of(decl, ";", 0, 0)});
+    let refs = client.request_raw(
+        "textDocument/references",
+        json!({
+            "textDocument":{"uri":a}, "position":pos, "context":{"includeDeclaration":false}
+        }),
+    );
+    assert_eq!(refs, json!([{"uri":b,"range":use_range}]));
+    let edit = client.request_raw(
+        "textDocument/rename",
+        json!({
+            "textDocument":{"uri":a}, "position":pos, "newName":"price"
+        }),
+    );
+    assert_eq!(
+        edit["changes"],
+        json!({
+            (a.as_str()):[{"range":decl_range,"newText":"price"}],
+            (b.as_str()):[{"range":use_range,"newText":"price"}]
+        })
+    );
     client.shutdown();
 }
 
