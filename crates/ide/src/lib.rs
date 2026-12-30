@@ -1400,21 +1400,12 @@ impl Analysis {
         })
     }
 
-    /// 文件 `file_id` 的 `range` 即将被替换成长度为 `insert_len` 的文本：先让签名记录看一眼
-    /// 编辑之前的语法树（数据库里的文本必须还是编辑之前的）。
-    pub fn record_signature_edit(
+    /// 批量编辑以数据库里缓存的语法树为起点，后续修改在请求内增量解析。
+    pub fn parse_for_edits(
         &self,
-        tracker: &mut SignatureTracker,
         file_id: FileId,
-        range: TextRange,
-        insert_len: TextSize,
-    ) -> Cancellable<()> {
-        self.with_db(|db| {
-            if let Some(file) = Self::file(db, file_id) {
-                let root = base_db::parse(db, file).syntax_node();
-                tracker.record_edit(&root, range, insert_len);
-            }
-        })
+    ) -> Cancellable<Option<syntax::Parse<syntax::ast::CompilationUnit>>> {
+        self.with_db(|db| Self::file(db, file_id).map(|file| base_db::parse(db, file)))
     }
 
     /// 整个文件里不改变行为的修复，合成一个操作（`source.fixAll`）。
