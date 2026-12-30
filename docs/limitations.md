@@ -11,8 +11,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   overloads, target-dependent generic method inference, parameterized subtypes with raw ancestors,
   and nested enclosing-type projections remain conservative.
   `unchecked` warnings skip most `var` declarations (except ordinary locals with a reliable
-  explicitly typed construction or cast initializer), diamonds, inferred generic calls and lambda
-  parameters. Unchecked generic array creation is reported for definitely expanded invocations of
+  explicitly typed construction or cast initializer), diamonds, inferred generic calls and
+  implicit or `var` lambda parameters (explicit non-var parameters without trailing dimensions or
+  varargs are checked when their types are reliable). Unchecked generic array creation is reported for definitely expanded invocations of
   non-generic methods and explicitly typed constructors with a known non-reifiable substituted
   varargs element and no resolved SafeVarargs annotation (including binary declarations).
   Generic method inference, implicit constructor invocations and uncertain receiver types remain
