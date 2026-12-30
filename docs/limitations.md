@@ -339,6 +339,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   LocalDate, LocalTime and LocalDateTime summaries use only recognized bootstrap JDK
   field layouts; unreadable or malformed values retain ordinary expandable object labels.
 
+- Debugger Optional summaries are passive: exact bootstrap JDK Optional instances
+  show empty/present and bounded boxed primitive or String values (up to 256 UTF-16
+  code units). Other contents, unrecognized string layouts and larger strings show
+  presence only; raw fields remain expandable.
+
 ### Catch/finally code actions (OpenIDEA #682)
 
 These are standard textDocument/codeAction assists, including the lazy
