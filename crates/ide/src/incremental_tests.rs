@@ -2121,6 +2121,32 @@ fn index_leaves_no_bean_syntax_to_the_first_request() {
     }
 }
 
+/// 另一个窗口加入，看得到的注解没有变：不重新解析 Bean 的语法。
+#[test]
+fn a_window_that_joins_keeps_the_bean_syntax() {
+    let mut host = bean_host(bean_files(&bean_sources(20)));
+    let (expected, _) = bean_markers(&host);
+    let window = |window: u64, module: u32, root: &str| {
+        let project = base_db::WindowProject {
+            modules: [base_db::ModuleId(module)].into_iter().collect(),
+            ..Default::default()
+        };
+        let files = base_db::WindowFiles {
+            roots: vec![root.into()],
+            ..Default::default()
+        };
+        (window, Arc::new(project), files)
+    };
+    host.set_windows(vec![window(1, 0, ""), window(2, 90, "/elsewhere")]);
+    let groups = base_db::workspace(&host.db).window_groups(&host.db);
+    assert_ne!(*groups, base_db::WindowGroups::default());
+    let (markers, executed) = bean_markers(&host);
+    assert_eq!(markers, expected);
+    for query in ["file_bean_syntax", "file_point_syntax"] {
+        assert_eq!(executed.count(query), 0, "{executed:?}");
+    }
+}
+
 #[test]
 fn index_does_not_look_for_beans_without_spring() {
     let mut sources = bean_sources(3);

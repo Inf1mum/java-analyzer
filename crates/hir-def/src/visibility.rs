@@ -22,15 +22,16 @@ use std::{
 };
 
 use base_db::{
-    workspace, Db, DependencyTarget, FileKind, ModuleId, Scope, SourceFile, SourceRootKind,
-    Workspace,
+    workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleId, Place, Scope, SourceFile,
+    SourceRootKind, WindowGroup, Workspace,
 };
 use classfile::ClassContainer;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::{
-    class_header, class_in_origin, file_scope, has_copies, lookup_any_class, package_classes,
-    package_exists, source_class_index, ClassId, ClassOrigin, Name, Platform, Visibility,
+    class_header, class_in_origin, class_origin, file_scope, has_copies, lookup_any_class,
+    package_classes, package_exists, source_class_index, ClassId, ClassOrigin, Name, Platform,
+    SourceClassIndex, Visibility,
 };
 
 /// 定长位集，下标是模块号或类路径容器号。
@@ -275,20 +276,43 @@ pub(crate) fn file_kind_of(db: &dyn Db, file: SourceFile) -> Option<FileKind> {
         .map(|e| e.kind)
 }
 
-/// 文件能看到的范围：模块号和是不是测试代码。散落文件、库源码文件，以及能看到全部类的文件为 `None`。
+/// 决定文件属于哪一组窗口的位置，见 [`Place`]。
+pub fn place_of(db: &dyn Db, file: SourceFile) -> Place {
+    file_kind_of(db, file).map_or(Place::Library, |kind| Place::new(db, file, kind))
+}
+
+/// 打开文件 `file` 的那些窗口。
+pub fn window_group(db: &dyn Db, file: SourceFile) -> WindowGroup {
+    WindowGroup::of(db, &place_of(db, file))
+}
+
+/// 文件能看到的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSight {
+    /// 模块号和是不是测试代码
+    Module(ModuleId, bool),
+    /// 散落文件：打开它所在的根的那些窗口
+    Loose(WindowGroup),
+}
+
+/// 库源码文件，以及能看到全部类的文件为 `None`。
 /// 按文件缓存：最常见的"什么都看得到"只要一次查询就能确定。
 #[salsa::tracked(returns(clone))]
-fn file_sight(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
+fn file_sight(db: &dyn Db, file: SourceFile) -> Option<FileSight> {
     let (module, test) = match file_kind_of(db, file)? {
         FileKind::Workspace {
             module: Some(module),
             root,
         } => (module, root.is_test()),
-        _ => return None,
+        FileKind::Workspace { module: None, .. } => {
+            let group = window_group(db, file);
+            return (!group.is_all(db)).then_some(FileSight::Loose(group));
+        }
+        FileKind::Library { .. } => return None,
     };
     let index = visibility_index(db, workspace(db));
     let sight = index.modules.get(module.0 as usize)?;
-    (!sight[test as usize].all).then_some((module, test))
+    (!sight[test as usize].all).then_some(FileSight::Module(module, test))
 }
 
 /// 文件所在的模块和是不是测试代码。散落文件、库源码文件为 `None`。
@@ -303,7 +327,9 @@ fn file_place(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
 }
 
 fn with_sight<R>(db: &dyn Db, from: SourceFile, f: impl FnOnce(&Sight) -> R) -> Option<R> {
-    let (module, test) = file_sight(db, from)?;
+    let FileSight::Module(module, test) = file_sight(db, from)? else {
+        return None;
+    };
     let index = visibility_index(db, workspace(db));
     let sight = index.modules.get(module.0 as usize)?;
     Some(f(&sight[test as usize]))
@@ -314,7 +340,26 @@ pub fn is_visible_from(db: &dyn Db, from: Option<SourceFile>, class: ClassId) ->
     let Some(from) = from else {
         return true;
     };
-    with_sight(db, from, |sight| sight.sees(db, class)).unwrap_or(true)
+    match file_sight(db, from) {
+        None => true,
+        Some(FileSight::Module(module, test)) => visibility_index(db, workspace(db))
+            .modules
+            .get(module.0 as usize)
+            .is_none_or(|sight| sight[test as usize].sees(db, class)),
+        Some(FileSight::Loose(group)) => {
+            class_origin(db, class).is_none_or(|origin| group_has(db, group, origin))
+        }
+    }
+}
+
+/// 类的这一份在不在窗口组 `group` 里。
+fn group_has(db: &dyn Db, group: WindowGroup, origin: ClassOrigin) -> bool {
+    match origin {
+        ClassOrigin::Source { file, .. } => {
+            file_kind_of(db, file).is_none_or(|kind| group.has_kind(db, file, kind))
+        }
+        ClassOrigin::Binary { container } => group.has_container(db, container),
+    }
 }
 
 /// 包 `package`（斜杠形式）在文件 `from` 里是否存在：包里至少有一个这个文件看得到的顶层类。
@@ -382,7 +427,20 @@ pub fn lookup_class_from(
                 .or_else(|| crate::binary_class(db, platform, binary_name)),
             _ => None,
         };
-        return Some(declared.or_else(library).unwrap_or(primary));
+        if let Some(class) = declared.or_else(library) {
+            return Some(class);
+        }
+        let Some(FileSight::Loose(group)) = file_sight(db, from) else {
+            return Some(primary);
+        };
+        let mut origins = origins(&index, class_paths, platform, binary_name)
+            .filter(|origin| group_has(db, group, *origin));
+        let first = origins.next()?;
+        let mut all = std::iter::once(first).chain(origins);
+        let best = all
+            .find(|origin| !is_misplaced(class_paths, *origin, binary_name))
+            .unwrap_or(first);
+        return class_in_origin(db, binary_name, best);
     };
     // 最常见的情况：主副本就在本模块里，而且没有更靠前的副本
     if let Some((
@@ -401,23 +459,35 @@ pub fn lookup_class_from(
     }
     let visibility = visibility_index(db, workspace(db));
     let sight = &visibility.modules.get(module.0 as usize)?[test as usize];
-    let origins = index
+    let (_, best) = origins(&index, class_paths, platform, binary_name)
+        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
+        .min_by_key(|(rank, origin)| (is_misplaced(class_paths, *origin, binary_name), *rank))?;
+    class_in_origin(db, binary_name, best)
+}
+
+/// 名为 `binary_name` 的类在平台 `platform` 上的各份：先源码，再按类路径的顺序。
+fn origins<'a>(
+    index: &'a SourceClassIndex,
+    class_paths: &'a ClassPaths,
+    platform: Platform,
+    binary_name: &'a str,
+) -> impl Iterator<Item = ClassOrigin> + 'a {
+    index
         .declarations(binary_name)
         .map(|(file, idx)| ClassOrigin::Source { file, idx })
         .chain(
             class_paths
                 .containers_of(platform.index(), binary_name)
                 .map(|container| ClassOrigin::Binary { container }),
-        );
-    // 编译器读不到放错路径的，只有这样的一份时才用它
-    let misplaced = |origin| match origin {
+        )
+}
+
+/// 编译器读不到放错路径的，只有这样的一份时才用它。
+fn is_misplaced(class_paths: &ClassPaths, origin: ClassOrigin, binary_name: &str) -> bool {
+    match origin {
         ClassOrigin::Binary { container } => !class_paths.is_at_own_path(container, binary_name),
         ClassOrigin::Source { .. } => false,
-    };
-    let (_, best) = origins
-        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
-        .min_by_key(|(rank, origin)| (misplaced(*origin), *rank))?;
-    class_in_origin(db, binary_name, best)
+    }
 }
 
 /// 二进制名为 `binary_name` 的顶层类和 `from` 一起编译，或者由它依赖的模块编译（见

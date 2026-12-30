@@ -35,7 +35,9 @@ pub use crate::{
         ModuleData, ModuleId, PathFilter, ProjectGraph, ReplacedJar, Scope, SourceRoot,
         SourceRootKind,
     },
-    window_scope::{ScopeContents, WindowFiles, WindowProject, WindowScope},
+    window_scope::{
+        Place, ScopeContents, WindowFiles, WindowGroup, WindowGroups, WindowProject, WindowScope,
+    },
 };
 
 #[salsa::db]
@@ -216,6 +218,9 @@ pub struct Workspace {
     /// 只用来判断生成的构造器是否确定
     #[returns(ref)]
     pub lombok_configs: Arc<Vec<Arc<str>>>,
+    /// 哪些窗口打开了各个模块、目录。名字解析、类型推断里只有说不准属于谁的内容才读它
+    #[returns(ref)]
+    pub window_groups: WindowGroups,
     /// 从不改变，只有耐久度有意义，见 [`rely_on_edited_sources`]
     pub edited_sources: (),
 }
@@ -258,6 +263,7 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(Vec::new()),
             PlatformPlan::default().modules(),
             Arc::new(Vec::new()),
+            WindowGroups::default(),
             (),
         )
         .durability(salsa::Durability::MEDIUM)

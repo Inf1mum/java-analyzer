@@ -19,7 +19,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use base_db::{Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
+use base_db::{Db, FileId, FileKind, ModuleId, Place, SourceFile, SourceRootKind, WindowGroup};
 use hir::{
     class_data, BinaryAnnotation, BodyId, ClassData, ClassId, FieldId, GenericOwner,
     InferenceResult, LocalId, LocalKind, MethodId, MethodSig, Modifiers, NullAnnotation,
@@ -298,10 +298,19 @@ fn scope_files(db: &dyn Db) -> Vec<(FileId, SourceFile)> {
 }
 
 #[salsa::tracked(returns(clone))]
-fn scope_defaults(db: &dyn Db) -> Arc<ScopeDefaults> {
+fn scope_defaults_at(db: &dyn Db, _ws: base_db::Workspace, place: Place) -> Arc<ScopeDefaults> {
+    scope_defaults(db, base_db::workspace(db), WindowGroup::of(db, &place))
+}
+
+/// `group` 里的 `package-info.java` 和 `module-info.java` 规定的默认值。
+#[salsa::tracked(returns(clone))]
+fn scope_defaults(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<ScopeDefaults> {
     base_db::rely_on_edited_sources(db);
     let mut res = ScopeDefaults::default();
     for &(file_id, file) in scope_files(db) {
+        if !group.has_file(db, file) {
+            continue;
+        }
         let cu = base_db::parse(db, file).tree();
         if let Some(package) = cu.package() {
             let defaults = Defaults::of_modifiers(package.modifier_list());
@@ -581,12 +590,14 @@ impl<'a> Ctx<'a> {
                 return defaults.or(self.class_defaults(outer));
             }
         }
-        let scopes = scope_defaults(self.db);
+        let file = hir::class_source_file(self.db, class);
+        let place = file.map_or(Place::Library, |file| hir::place_of(self.db, file));
+        let scopes = scope_defaults_at(self.db, base_db::workspace(self.db), place);
         if let Some(package) = scopes.packages.get(data.package()) {
             defaults = defaults.or(*package);
         }
         if !defaults.settled() && !scopes.modules.is_empty() {
-            let module = hir::class_source_file(self.db, class)
+            let module = file
                 .and_then(|file| base_db::file_entry(self.db, file.file_id(self.db)))
                 .and_then(|entry| match entry.kind {
                     FileKind::Workspace { module, .. } => Some(module),

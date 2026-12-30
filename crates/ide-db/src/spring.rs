@@ -3,7 +3,9 @@
 //!
 //! 配置项按 Spring 的宽松绑定比较：忽略大小写、`-` 和 `_`（`app.max-size` 等同于 `app.maxSize`）。
 
-use base_db::{workspace, Db, DependencyTarget, FileId, ModuleId, ResourceFile, Scope};
+use base_db::{
+    workspace, Db, DependencyTarget, FileId, ModuleId, ResourceFile, Scope, WindowGroup,
+};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxToken, TextRange, TextSize,
@@ -52,20 +54,29 @@ pub fn workspace_has_spring_config(db: &dyn Db) -> bool {
 }
 
 /// 一个模块能看到的配置文件：它自己的、它依赖的模块的，以及不属于任何模块的。
-/// `module` 为 `None` 时全部可见。
-pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceFile> {
-    config_resources(db, module, false)
+/// `module` 为 `None` 时全部可见。只算窗口组 `group` 里的。
+pub fn visible_resources(
+    db: &dyn Db,
+    module: Option<ModuleId>,
+    group: WindowGroup,
+) -> Vec<ResourceFile> {
+    config_resources(db, module, group, false)
 }
 
 /// 导航时，共享模块里的 Java 代码还可以读到依赖它的应用提供的 Spring Boot 配置。
 /// 这种关联不改变编译类路径，也不影响补全和诊断。
-pub fn navigation_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceFile> {
-    config_resources(db, module, true)
+pub fn navigation_resources(
+    db: &dyn Db,
+    module: Option<ModuleId>,
+    group: WindowGroup,
+) -> Vec<ResourceFile> {
+    config_resources(db, module, group, true)
 }
 
 fn config_resources(
     db: &dyn Db,
     module: Option<ModuleId>,
+    group: WindowGroup,
     include_consumers: bool,
 ) -> Vec<ResourceFile> {
     let ws = workspace(db);
@@ -73,7 +84,7 @@ fn config_resources(
     let resources: Vec<&ResourceFile> = ws
         .resources(db)
         .iter()
-        .filter(|r| is_config_name(&r.name))
+        .filter(|r| is_config_name(&r.name) && group.has_resource(db, r))
         .collect();
     let Some(module) = module else {
         return resources.into_iter().cloned().collect();
@@ -114,8 +125,12 @@ fn config_resources(
 }
 
 /// 模块能看到的全部配置项。
-pub fn config_properties(db: &dyn Db, module: Option<ModuleId>) -> Vec<ConfigProperty> {
-    properties_in(visible_resources(db, module))
+pub fn config_properties(
+    db: &dyn Db,
+    module: Option<ModuleId>,
+    group: WindowGroup,
+) -> Vec<ConfigProperty> {
+    properties_in(visible_resources(db, module, group))
 }
 
 fn properties_in(resources: Vec<ResourceFile>) -> Vec<ConfigProperty> {
@@ -1235,10 +1250,11 @@ pub fn property_references_in_file(
 pub fn matching_properties(
     db: &dyn Db,
     module: Option<ModuleId>,
+    group: WindowGroup,
     key: &str,
 ) -> Vec<ConfigProperty> {
     let wanted = canonical(key);
-    properties_in(navigation_resources(db, module))
+    properties_in(navigation_resources(db, module, group))
         .into_iter()
         .filter(|p| canonical(&p.key) == wanted)
         .collect()

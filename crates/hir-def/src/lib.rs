@@ -57,7 +57,7 @@ pub use crate::{
     },
     modules::{
         has_module_info_file, has_source_modules, module_graph, module_import_candidates,
-        module_imports, ModuleGraph, ModuleInfo,
+        module_imports, platform_module_graph, ModuleGraph, ModuleInfo,
     },
     platform::{classes_on, is_on_earlier_platform, library_identity, Platform},
     resolver::{
@@ -76,6 +76,6 @@ pub use crate::{
     visibility::{
         borrows_sources, class_in_replaced_jar, explicit_import_in_replaced_jar,
         imports_static_member, is_preferred_from, is_visible_from, lookup_class_from,
-        modules_using, package_visible_from,
+        modules_using, package_visible_from, place_of, window_group,
     },
 };

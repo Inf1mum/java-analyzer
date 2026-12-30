@@ -260,11 +260,12 @@ pub(crate) fn config_keys_of(
     let module = crate::spring_config::workspace_module(db, source.file.file_id(db));
     // 只有源码里的配置类记着绑定到哪个成员，不用看依赖库和元数据文件里的配置项
     let platform = hir::Platform::of_file(db, source.file);
-    let mut res: Vec<ReferenceItem> = source_metadata(db, workspace(db), platform)
+    let group = hir::window_group(db, source.file);
+    let mut res: Vec<ReferenceItem> = source_metadata(db, workspace(db), platform, group)
         .properties
         .iter()
         .filter(|property| binds(property))
-        .flat_map(|property| ide_db::spring::matching_properties(db, module, &property.name))
+        .flat_map(|property| ide_db::spring::matching_properties(db, module, group, &property.name))
         .map(|key| ReferenceItem {
             file_id: key.file_id,
             range: key.key_range,

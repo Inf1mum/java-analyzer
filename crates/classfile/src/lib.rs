@@ -478,29 +478,32 @@ impl ClassPath {
 
     /// 每个容器里名为 `entry` 的资源（按容器顺序），附带容器的磁盘路径。
     pub fn read_resources(&self, entry: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        self.read_resources_many(&[entry])
+        let found = self.read_resources_many(&[entry]).into_iter();
+        found
+            .map(|(idx, bytes)| (self.containers[idx as usize].path().to_path_buf(), bytes))
+            .collect()
     }
 
     /// 同一个 jar 只扫一轮，避免按资源名反复遍历类路径时挤掉刚读过的 ZIP 目录。
     /// 结果顺序和按名字依次调用 `read_resources` 一致（同名时按类路径顺序）。
-    pub fn read_resources_many(&self, entries: &[&str]) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    /// 每一份带着容器的下标。
+    pub fn read_resources_many(&self, entries: &[&str]) -> Vec<(u32, Vec<u8>)> {
         let mut groups = vec![Vec::new(); entries.len()];
-        for (container, hits) in self
-            .containers
-            .iter()
-            .zip(map_containers(&self.containers, |c| {
-                if !c.may_have_resource(entries) {
-                    return Vec::new();
-                }
-                entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, entry)| c.read_resource(entry).map(|bytes| (i, bytes)))
-                    .collect::<Vec<_>>()
-            }))
+        for (container, hits) in map_containers(&self.containers, |c| {
+            if !c.may_have_resource(entries) {
+                return Vec::new();
+            }
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| c.read_resource(entry).map(|bytes| (i, bytes)))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .enumerate()
         {
             for (i, bytes) in hits {
-                groups[i].push((container.path().to_path_buf(), bytes));
+                groups[i].push((container as u32, bytes));
             }
         }
         groups.into_iter().flatten().collect()
@@ -633,16 +636,11 @@ impl ClassPath {
         self.subpackages.get(package).map_or(&[], Vec::as_slice)
     }
 
-    /// 类路径上的模块：JDK 的各个模块、模块化 jar、普通 jar 对应的自动模块。
-    pub fn modules(&self) -> &[ModuleDescriptor] {
-        &self.indexed_modules().0
-    }
-
-    /// 声明模块 `name` 的容器（jar、JDK 镜像）的路径。
-    pub fn module_path(&self, name: &str) -> Option<&std::path::Path> {
+    /// 类路径上的模块：JDK 的各个模块、模块化 jar、普通 jar 对应的自动模块，和声明它的容器的下标。
+    /// 几个容器声明了同名的模块时都在，按类路径的顺序。
+    pub fn modules(&self) -> impl Iterator<Item = (&ModuleDescriptor, u32)> {
         let (modules, containers) = self.indexed_modules();
-        let idx = modules.iter().position(|m| m.name == name)?;
-        Some(self.containers[containers[idx] as usize].path())
+        modules.iter().zip(containers.iter().copied())
     }
 
     /// 模块声明和与之一一对应的容器下标。
@@ -653,10 +651,8 @@ impl ClassPath {
             let per_container = map_containers(&self.containers, |c| c.modules());
             for (idx, modules) in per_container.into_iter().enumerate() {
                 for module in modules {
-                    if !res.iter().any(|m| m.name == module.name) {
-                        res.push(module);
-                        containers.push(idx as u32);
-                    }
+                    res.push(module);
+                    containers.push(idx as u32);
                 }
             }
             (res, containers)

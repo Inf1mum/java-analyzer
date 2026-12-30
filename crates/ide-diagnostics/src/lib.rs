@@ -1046,7 +1046,7 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
         && tree
             .module_imports
             .iter()
-            .all(|module| hir::module_graph(db, platform).get(module).is_some())
+            .all(|module| hir::module_graph(db, file).get(module).is_some())
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
@@ -1556,13 +1556,13 @@ fn import_diagnostics(
 
     let access = module_access::module_access(db, file);
     // Only files in a named module need the module graph.
-    let access_graph = access.as_ref().map(|_| hir::module_graph(db, platform));
+    let access_graph = access.as_ref().map(|_| hir::module_graph(db, file));
     for import in cu.imports() {
         let Some(name) = import.name() else { continue };
         // 模块导入：模块不存在、或者当前模块没有读取它时报错（类路径上一个模块也没有时说明没找到
         // JDK，不报）；不提示"未使用"
         if import.is_module() {
-            let graph = hir::module_graph(db, platform);
+            let graph = hir::module_graph(db, file);
             let module = name.text();
             if graph.get(&module).is_none() && !graph.is_empty() {
                 out.push(Diagnostic {
@@ -1781,7 +1781,7 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
     let Some(access) = module_access::module_access(db, file) else {
         return;
     };
-    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
+    let graph = hir::module_graph(db, file);
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     // 同一个成员里已经写出来的类型：那里已经报过，目标类型不再重复报。

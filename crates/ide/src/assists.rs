@@ -372,7 +372,7 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if !rest.is_empty()
         && (!type_position
             || !in_source_root(ctx.db, ctx.file)
-            || hir::has_module_info_file(ctx.db))
+            || hir::has_module_info_file(ctx.db, ctx.file))
     {
         rest.clear();
     }

@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, WindowScope};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, WindowGroup, WindowScope};
 use hir::Definition;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -1797,7 +1797,12 @@ fn module_web_configs(db: &dyn Db) -> Arc<Vec<ModuleWebConfig>> {
 }
 
 /// `${key:default}` 形式的服务名：先在客户端模块的配置里找 `key`，找不到用默认值。
-fn resolve_service(db: &dyn Db, client_module: Option<ModuleId>, service: &str) -> String {
+fn resolve_service(
+    db: &dyn Db,
+    client_module: Option<ModuleId>,
+    group: WindowGroup,
+    service: &str,
+) -> String {
     let Some(inner) = service
         .trim()
         .strip_prefix("${")
@@ -1806,7 +1811,7 @@ fn resolve_service(db: &dyn Db, client_module: Option<ModuleId>, service: &str) 
         return service.trim().to_owned();
     };
     let (key, default) = inner.split_once(':').unwrap_or((inner, ""));
-    let configured = ide_db::spring::config_properties(db, client_module)
+    let configured = ide_db::spring::config_properties(db, client_module, group)
         .into_iter()
         .find(|p| ide_db::spring::canonical(&p.key) == ide_db::spring::canonical(key))
         .map(|p| p.value);
@@ -1846,7 +1851,12 @@ fn matching_servers(db: &dyn Db, scope: WindowScope, clients: &[&Endpoint]) -> V
             service: Some(service),
         } = &client.side
         {
-            let service = resolve_service(db, client.module, service);
+            let service = resolve_service(
+                db,
+                client.module,
+                crate::beans::group_of_id(db, client.file_id),
+                service,
+            );
             let preferred = service_modules(db, &service);
             if found
                 .iter()

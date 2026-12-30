@@ -63,7 +63,8 @@ use std::{
 
 use base_db::{
     salsa::{self, Setter},
-    workspace, Db, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowProject,
+    workspace, Db, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowGroup,
+    WindowGroups, WindowProject,
 };
 use ide_db::RootDatabase;
 use rayon::prelude::*;
@@ -274,6 +275,17 @@ impl AnalysisHost {
                 scope.project(&host.db) == project && **scope.files(&host.db) == *files
             })
         };
+        let contents: Vec<_> = windows
+            .iter()
+            .map(|(_, project, files)| (&**project, &files.roots[..]))
+            .collect();
+        let groups = WindowGroups::new(&contents);
+        let ws = workspace(&self.db);
+        if *ws.window_groups(&self.db) != groups {
+            ws.set_window_groups(&mut self.db)
+                .with_durability(salsa::Durability::MEDIUM)
+                .to(groups);
+        }
         let previous = std::mem::take(&mut self.windows);
         // 先定下内容没变的，免得它们的范围被别的窗口改写
         let mut changed = Vec::new();
@@ -781,7 +793,9 @@ impl Analysis {
             // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
             if ide_db::spring::workspace_has_spring_config(db) {
                 for platform in hir::Platform::all(db) {
-                    let _ = ide_db::spring_metadata::MetadataSet::load(db, platform);
+                    for group in WindowGroup::every(db) {
+                        let _ = ide_db::spring_metadata::MetadataSet::load(db, platform, group);
+                    }
                 }
             }
             (files.len(), symbols)
@@ -890,10 +904,16 @@ impl Analysis {
         from: Option<FileId>,
     ) -> Cancellable<Option<HoverResult>> {
         self.with_db(|db| {
-            let from = key_platform(db, from);
             if let DefKey::ConfigKey { key } = key {
-                return config_file::resolve_key(db, from, key);
+                let resource = from.and_then(|file| base_db::resource_file(db, file));
+                let group = match (resource, from) {
+                    (Some(resource), _) => WindowGroup::of_resource(db, &resource),
+                    (None, Some(file)) => beans::group_of_id(db, file),
+                    (None, None) => WindowGroup::ALL,
+                };
+                return config_file::resolve_key(db, key_platform(db, from), group, key);
             }
+            let from = key_platform(db, from);
             let def = ide_completion::resolve_definition(db, from, key)?;
             Some(hover::hover_for_definition(db, &def))
         })
