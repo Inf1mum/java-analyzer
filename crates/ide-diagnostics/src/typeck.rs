@@ -5618,6 +5618,7 @@ fn switch_exhaustiveness(
         let Some(scrutinee_ty) = result.type_of(scrutinee.syntax().text_range()) else {
             continue;
         };
+        let scrutinee_ty = &scrutinee_ty.upper_bound(db, platform);
         if scrutinee_ty.contains_unknown() {
             continue;
         }
@@ -5839,6 +5840,7 @@ fn switch_dominance(
         let Some(scrutinee_ty) = result.type_of(scrutinee.syntax().text_range()) else {
             continue;
         };
+        let scrutinee_ty = &scrutinee_ty.upper_bound(db, platform);
         if scrutinee_ty.contains_unknown() {
             continue;
         }

@@ -999,13 +999,6 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::InaccessibleMember,
                 ),
-                InferDiagnosticKind::CannotInferTypeVars { name, vars } => (
-                    base_db::tr!(
-                        "无法推断 `{name}` 的类型参数 {vars}：实参不是函数式接口",
-                        "Cannot infer type-variable(s) {vars} for `{name}`: argument is not a functional interface"
-                    ),
-                    DiagnosticCode::ArgumentMismatch,
-                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -16570,7 +16563,12 @@ class Main {{
         ));
         let mismatches: Vec<&str> = diags
             .iter()
-            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(mismatches.len(), 5, "{diags:?}");
@@ -16723,10 +16721,7 @@ class Main2 {
                 (DiagnosticCode::Unchecked, "items"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
-                (
-                    DiagnosticCode::TypeMismatch,
-                    "Sets2.withItems(comparator, java.util.List.of(\"x\"))",
-                ),
+                (DiagnosticCode::ArgumentMismatch, "withItems"),
             ],
             "{diags:?}"
         );
@@ -17640,6 +17635,9 @@ class G<K> {
                 (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "str".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "box".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "copy".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "second".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "twice".to_owned()),
             ],
         );
     }
@@ -22436,21 +22434,12 @@ class Main {
         );
         let errors: Vec<_> = diags
             .into_iter()
-            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
             .collect();
-        assert_eq!(
-            errors,
-            [
-                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "num".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
-            ]
+        assert_eq!(errors.len(), 9, "{errors:?}");
+        assert!(
+            errors.iter().all(|(_, text)| text == "() -> {}"),
+            "{errors:?}"
         );
     }
 
@@ -23396,9 +23385,8 @@ class M5 {
     /// #446：泛型方法推出的结果也要和目标类型核对，不能因为调用本身成立就放过赋值。
     #[test]
     fn generic_call_result_assignment_is_checked() {
-        assert_eq!(
-            mismatches(
-                r#"
+        let rejected: Vec<String> = check(
+            r#"
 class M6 {
     static <T> T[] id(T[] x) { return x; }
     static <T> T id2(T x) { return x; }
@@ -23415,14 +23403,13 @@ class M6 {
         Object[] d = copy(new String[] {"a"}, 1);
     }
 }
-"#
-            ),
-            [
-                "id(new int[] {1})",
-                "id(new int[] {2})",
-                "copy(new int[] {1}, 2)"
-            ]
-        );
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+        .map(|(_, text)| text)
+        .collect();
+        assert_eq!(rejected, ["id", "id", "copy"]);
     }
 
     /// #447：赋值表达式作条件时，结果也必须是 boolean。
@@ -23700,7 +23687,10 @@ class Dia {
             .collect();
         assert_eq!(
             mismatches,
-            ["(java.util.List.of(1))", "(java.util.List.of(1L))"],
+            [
+                "new java.util.ArrayList<>(java.util.List.of(1))",
+                "new java.util.ArrayList<>(java.util.List.of(1L))"
+            ],
             "{diags:?}"
         );
     }
@@ -25531,6 +25521,7 @@ class Main {
             [
                 (DiagnosticCode::TypeMismatch, "Entity::getName"),
                 (DiagnosticCode::TypeMismatch, "Entity::getName"),
+                (DiagnosticCode::TypeMismatch, "Entity::getName"),
             ],
             "{diags:?}"
         );
@@ -25690,12 +25681,22 @@ class Main {
         ));
         let mismatches: Vec<&str> = diags
             .iter()
-            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(
             mismatches,
-            ["(1)", "(1)", "(\"x\")", "(\"x\")"],
+            [
+                "List.of(new Box<>(1))",
+                "Maps.of(\"k\", new Box<>(1))",
+                "take",
+                "takeBox"
+            ],
             "{diags:?}"
         );
     }
@@ -25788,7 +25789,13 @@ class Overloaded<T> {
             .collect();
         assert_eq!(
             errors,
-            ["(b,a)", "(second,first)", "(b,a)", "(b,a)", "(1,2)"],
+            [
+                "new Pair<>(b,a)",
+                "new Pair<>(second,first)",
+                "new Pair<>(b,a)",
+                "new Pair<>(b,a)",
+                "new Pair<>(1,2)"
+            ],
             "{diags:?}"
         );
         assert_eq!(diags.len(), errors.len(), "{diags:?}");
@@ -25887,7 +25894,6 @@ class Main2 {
             mismatches,
             [
                 (DiagnosticCode::TypeMismatch, "first(new Adapter2<>(list))"),
-                (DiagnosticCode::TypeMismatch, "(list)"),
                 (
                     DiagnosticCode::TypeMismatch,
                     "List.of(new Adapter2<>(list))"
@@ -25966,12 +25972,7 @@ class Main {
         assert_eq!(bad.len(), 2, "{diags:?}");
         assert!(
             bad.iter()
-                .all(|(code, _)| *code == DiagnosticCode::TypeMismatch),
-            "{diags:?}"
-        );
-        assert!(
-            bad.iter()
-                .all(|(_, text)| text.contains("joining") || text.contains("String::length")),
+                .all(|(code, text)| *code == DiagnosticCode::ArgumentMismatch && text == "collect"),
             "{diags:?}"
         );
     }
@@ -26055,11 +26056,6 @@ class Main {
             })
             .collect();
         assert_eq!(bad.len(), 3, "{diags:?}");
-        assert!(
-            bad.iter()
-                .all(|(code, _)| *code == DiagnosticCode::ArgumentMismatch),
-            "{diags:?}"
-        );
         assert!(
             bad.iter().all(|(_, text)| text.contains("drop")),
             "{diags:?}"
@@ -26410,12 +26406,12 @@ class Main {
                 )
             })
             .collect();
-        assert_eq!(bad.len(), 2, "{diags:?}");
+        // only the arm with a class body; the erroneous switches are reported on their own
+        assert_eq!(bad.len(), 1, "{diags:?}");
         assert!(
             bad.iter().all(|(_, text)| text.contains("drop")),
             "{diags:?}"
         );
-        // the two structurally erroneous switches keep their own report too
         let invalid_switch: Vec<&(DiagnosticCode, String)> = diags
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::InvalidSwitch)

@@ -33,12 +33,12 @@ class Unchecked {
     String[] wrongArrayResult(F<String> f) { return /*@wrongArrayResult*/f.arrayResult(raw()); }
     I<Integer> staticRaw() { return F.stat(raw()); }
     I<Integer> staticTyped() { return /*@staticTyped*/F.stat(strings()); }
-    I<Integer> wrongOtherArgument(F<String> f) { return /*@wrongOtherArgument*/f.pair(raw(), 1); }
+    I<Integer> wrongOtherArgument(F<String> f) { return f./*@wrongOtherArgument*/pair(raw(), 1); }
     I<Integer> genericRaw(F<String> f) { return f.generic(raw()); }
     I<Integer> genericTyped(F<String> f) { return f.generic(ints()); }
     I<Integer> typed(F<String> f) { return /*@typed*/f.filter(strings()); }
     I<Integer> subtype(F<String> f, ParamSub r) { return /*@subtype*/f.filter(r); }
-    I<Integer> wrongArg(F<String> f) { return /*@wrongArg*/f.filter(ints()); }
+    I<Integer> wrongArg(F<String> f) { return f./*@wrongArg*/filter(ints()); }
     I<Integer> genericWrong(F<String> f) { return /*@genericWrong*/f.generic(strings()); }
     I<Integer> objectFormal(F<String> f) { return /*@objectFormal*/f.any(raw()); }
     I<Integer> wildcardFormal(F<String> f) { return /*@wildcardFormal*/f.wildcard(raw()); }
@@ -80,10 +80,10 @@ class GateControls {
 //? diag type-mismatch gatePrimitive
 //? diag type-mismatch wrongArrayResult
 //? diag type-mismatch staticTyped
-//? diag type-mismatch wrongOtherArgument
+//? diag argument-mismatch wrongOtherArgument
 //? diag type-mismatch typed
 //? diag type-mismatch subtype
-//? diag type-mismatch wrongArg
+//? diag argument-mismatch wrongArg
 //? diag type-mismatch genericWrong
 //? diag type-mismatch objectFormal
 //? diag type-mismatch wildcardFormal
@@ -93,6 +93,7 @@ class GateControls {
 //? diag type-mismatch nullArgument
 //? diag type-mismatch typedCast
 //? diag only type-mismatch
+//? diag only argument-mismatch
 //? hover erased ~ "I value"
 //? hover parameterized ~ "I<String> another"
 //? hover wildcardRet ~ "I<String> wildcard"
