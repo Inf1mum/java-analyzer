@@ -325,9 +325,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   remain unsupported. Code fragments support partially sized arrays but assign only to their own
   declared variables (not array elements or fields).
   The explicit debug console (`repl`) accepts one simple `=` assignment to a program local,
-  field or array element. It uses debugger write semantics (JDWP does not expose final-local
-  modifiers), rejects final fields, and does not enable compound or nested program assignments,
-  increments, or writes in watches and hover.
+  field or array element, or a compound assignment to a primitive program local with primitive/
+  known-wrapper operands. It uses debugger write semantics (JDWP does not expose final-local
+  modifiers), rejects final fields, and does not enable compound writes to fields, arrays, boxed
+  or String locals, nested program assignments, increments, or writes in watches and hover.
+  Compound writes reject conditional expressions whose numeric types cannot be established
+  without evaluating the branches.
   Qualified `Interface.super.method(...)` can invoke an unambiguous public default from a
   resolved direct superinterface without virtual dispatch; qualified enclosing-class
   `Outer.super`, private interface-super methods, and uncertain inherited or overloaded
