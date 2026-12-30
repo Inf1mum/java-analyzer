@@ -15259,6 +15259,49 @@ class Main {
         );
     }
 
+    /// 通过原始类型的父接口继承成员时（JLS 4.8），菱形中间的泛型接口把成员签名擦除，
+    /// 但子接口里对被擦除抽象方法的泛型 default 覆写仍然成立：泛型方法的擦除等于被
+    /// 擦除的签名，类照样继承这个 default，不需要再实现（javac 接受）。
+    #[test]
+    fn raw_generic_superinterface_default_still_implements_abstract() {
+        let diags = check(
+            r#"
+interface PairVisitor<X, Y> {
+    void accept(X x, Y y);
+}
+
+interface Root {
+    <X, Y> int forEach(Object value, int offset, X x, Y y, PairVisitor<X, Y> c);
+}
+
+interface Node<T> extends Root {
+}
+
+interface Part extends Node {
+    @Override
+    default <X, Y> int forEach(Object value, int offset, X x, Y y, PairVisitor<X, Y> c) { return offset; }
+}
+
+abstract class Base<T> implements Part {
+}
+
+class Impl extends Base<String> {
+    int run() { return forEach(new Object(), 1, "a", "b", null); }
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MissingImplementation | DiagnosticCode::InvalidOverride
+                )
+            })
+            .collect();
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
     #[test]
     fn diamond_anonymous_class_members_are_checked() {
         let diags = check(
