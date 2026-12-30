@@ -251,6 +251,7 @@ enum QualifierValue {
     String(SmolStr),
     Boolean(bool),
     Int(i32),
+    Enum(hir::FieldId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +259,7 @@ enum QualifierValueKind {
     String,
     Boolean,
     Int,
+    Enum(ClassId),
 }
 
 impl QualifierValue {
@@ -266,6 +268,7 @@ impl QualifierValue {
             Self::String(_) => QualifierValueKind::String,
             Self::Boolean(_) => QualifierValueKind::Boolean,
             Self::Int(_) => QualifierValueKind::Int,
+            Self::Enum(field) => QualifierValueKind::Enum(field.class),
         }
     }
 }
@@ -297,12 +300,124 @@ fn qualifier_value(expr: &ast::Expr) -> Option<QualifierValue> {
     }
 }
 
+/// Preserve enum candidate ranges in the syntax-only cache. Only the
+/// semantic pass can establish that a reference denotes an enum constant of
+/// the annotation element's declared enum type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QualifierSyntaxValue {
+    Literal(QualifierValue),
+    EnumReference(TextRange),
+}
+
+fn qualifier_syntax_value(expr: &ast::Expr) -> Option<QualifierSyntaxValue> {
+    if let Some(value) = qualifier_value(expr) {
+        return Some(QualifierSyntaxValue::Literal(value));
+    }
+    matches!(expr, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
+        .then(|| QualifierSyntaxValue::EnumReference(expr.syntax().text_range()))
+}
+
+/// A direct enum constant reference must resolve to the actual enum field.
+/// A static final field of enum type (an alias), an unresolved or ambiguous
+/// name, and an enum constant from the wrong enum never prove a match.
+fn qualifier_enum_value(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    expr: &ast::Expr,
+) -> Option<QualifierValue> {
+    let name = match expr {
+        ast::Expr::NameExpr(name) => name.name_ref()?,
+        ast::Expr::FieldAccess(access) => access.name_ref()?,
+        _ => return None,
+    };
+    let inference = hir::infer_annotation_value(db, file, class, expr);
+    if !inference.diagnostics().is_empty() {
+        return None;
+    }
+    let &hir::Resolution::Field(field) = inference.resolution(name.syntax().text_range())? else {
+        return None;
+    };
+    if !hir::field_data(db, field)?.is_enum_constant()
+        || class_data(db, field.class)?.kind != hir::ClassKind::Enum
+    {
+        return None;
+    }
+    match expr {
+        ast::Expr::FieldAccess(access) => {
+            // Java permits an enum type name here, not a value expression
+            // accessing the same static field (e.g. instance.EAST).
+            let receiver = match access.receiver()? {
+                ast::Expr::NameExpr(receiver) => receiver.name_ref()?,
+                ast::Expr::FieldAccess(receiver) => receiver.name_ref()?,
+                _ => return None,
+            };
+            if inference.resolution(receiver.syntax().text_range())
+                != Some(&hir::Resolution::Class(field.class))
+            {
+                return None;
+            }
+        }
+        ast::Expr::NameExpr(_) => {
+            // Require an explicit, unambiguous static import for an
+            // unqualified reference. Incomplete on-demand imports may make
+            // the general expression resolver choose a tentative candidate.
+            let imports = hir::file_scope(db, file);
+            let mut matched = false;
+            for import in imports
+                .static_imports()
+                .filter(|import| !import.is_on_demand)
+            {
+                let Some((last, owner)) = import.segments.split_last() else {
+                    continue;
+                };
+                if *last != name.text() {
+                    continue;
+                }
+                if hir::resolve_import_class_visible(db, file, owner) != Some(field.class) {
+                    return None;
+                }
+                matched = true;
+            }
+            if !matched {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(QualifierValue::Enum(field))
+}
+
+fn resolve_qualifier_syntax_value(
+    db: &dyn Db,
+    scope: TypeScope,
+    value: &QualifierSyntaxValue,
+    expected: QualifierValueKind,
+) -> Option<QualifierValue> {
+    match value {
+        QualifierSyntaxValue::Literal(value) => Some(value.clone()),
+        QualifierSyntaxValue::EnumReference(range)
+            if matches!(expected, QualifierValueKind::Enum(_)) =>
+        {
+            let file = scope.file?;
+            let root = base_db::parse(db, file).syntax_node();
+            let expr = root
+                .covering_element(*range)
+                .ancestors()
+                .filter(|node| node.text_range() == *range)
+                .find_map(ast::Expr::cast)?;
+            qualifier_enum_value(db, file, scope.class?, &expr)
+        }
+        _ => None,
+    }
+}
+
 type QualifierAttributes = Vec<(SmolStr, QualifierValue)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QualifierSyntax {
     path: Vec<SmolStr>,
-    attributes: Option<QualifierAttributes>,
+    attributes: Option<Vec<(SmolStr, QualifierSyntaxValue)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,7 +443,7 @@ fn custom_qualifier_syntax(
                     if values.iter().any(|(existing, _)| *existing == name) {
                         return None;
                     }
-                    values.push((name, qualifier_value(&arg.value_expr()?)?));
+                    values.push((name, qualifier_syntax_value(&arg.value_expr()?)?));
                 }
                 Some(values)
             })();
@@ -480,10 +595,21 @@ fn qualifier_definition(db: &dyn Db, class: ClassId) -> QualifierDefinition {
             }
             Ty::Primitive(hir::PrimitiveType::Boolean) => QualifierValueKind::Boolean,
             Ty::Primitive(hir::PrimitiveType::Int) => QualifierValueKind::Int,
+            Ty::Class(class, _)
+                if class_data(db, class).is_some_and(|data| data.kind == hir::ClassKind::Enum) =>
+            {
+                QualifierValueKind::Enum(class)
+            }
             _ => return QualifierDefinition::Unsupported,
         };
         let default = match element.default_value() {
-            Some(default) => match default.expr().and_then(|expr| qualifier_value(&expr)) {
+            Some(default) => match default.expr().and_then(|expr| {
+                if matches!(kind, QualifierValueKind::Enum(_)) {
+                    qualifier_enum_value(db, file, class, &expr)
+                } else {
+                    qualifier_value(&expr)
+                }
+            }) {
                 Some(value) if value.kind() == kind => Some(value),
                 _ => return QualifierDefinition::Unsupported,
             },
@@ -532,11 +658,12 @@ fn resolve_custom_qualifiers(
                     definitions
                         .into_iter()
                         .map(|def| {
-                            let value = written
-                                .iter()
-                                .find(|(name, _)| *name == def.name)
-                                .map(|(_, value)| value.clone())
-                                .or(def.default)?;
+                            let value = match written.iter().find(|(name, _)| *name == def.name) {
+                                Some((_, value)) => {
+                                    resolve_qualifier_syntax_value(db, scope, value, def.kind)?
+                                }
+                                None => def.default?,
+                            };
                             (value.kind() == def.kind).then_some((def.name, value))
                         })
                         .collect::<Option<QualifierAttributes>>()
@@ -2033,6 +2160,166 @@ class Consumer {
                 ("compileOnly", "other")
             ]
         );
+    }
+
+    #[test]
+    fn custom_qualifiers_match_resolved_enum_constants_and_defaults() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation;
+public @interface Qualifier { String value() default ""; }
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation;
+public @interface Autowired { boolean required() default true; }
+//- /org/springframework/context/annotation/Bean.java
+package org.springframework.context.annotation;
+public @interface Bean { String[] value() default {}; String[] name() default {}; }
+//- /org/springframework/context/annotation/Primary.java
+package org.springframework.context.annotation;
+public @interface Primary {}
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype;
+public @interface Component { String value() default ""; }
+//- /q/Region.java
+package q;
+public enum Region { EAST, WEST, NORTH; public static final Region ALIAS = EAST; }
+//- /other/Region.java
+package other; public enum Region { EAST, WEST }
+//- /q/Mode.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+import static q.Region.EAST;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Mode { Region region() default EAST; boolean enabled() default true; }
+//- /q/Location.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Location { Region value(); }
+//- /q/Existing.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Existing { String value(); int count() default 2; boolean enabled() default true; }
+//- /p/Beans.java
+package p;
+import q.*;
+import org.springframework.stereotype.Component;
+import org.springframework.context.annotation.*;
+interface Service {}
+interface FactoryService {}
+interface AmbiguousService {}
+interface ControlService {}
+@Component @Existing("stable") class Stable implements ControlService {}
+@Component @Existing(value="stable", count=3, enabled=false) @Primary class Alternate implements ControlService {}
+@Component @Mode(region=Region.WEST) class First implements AmbiguousService {}
+@Component @Mode(region=Region.WEST) class Second implements AmbiguousService {}
+@Component @Mode class East implements Service {}
+@Component @Mode(region=Region.WEST) @Primary class West implements Service {}
+@Component @Mode(enabled=false) class Disabled implements Service {}
+@Component @Location(Region.NORTH) class North implements Service {}
+@Mode(region=Region.NORTH) class FactoryImpl implements FactoryService {}
+class Config {
+ @Bean FactoryImpl inherited(){return null;}
+ @Bean @Mode(region=Region.WEST) FactoryImpl override(){return null;}
+}
+//- /p/Consumer.java
+package p;
+import q.*;
+import static q.Region.EAST;
+import org.springframework.beans.factory.annotation.Autowired;
+@Component class Consumer {
+ @Autowired @Mode Service defaults;
+ @Autowired @Mode(region=EAST) Service imported;
+ @Autowired @Mode(region=q.Region.EAST) Service qualified;
+ @Autowired @Mode(region=Region.WEST) Service west;
+ @Autowired @Mode(region=Region.EAST, enabled=false) Service disabled;
+ @Autowired @Location(Region.NORTH) Service north;
+ @Autowired @Mode(region=Region.NORTH) FactoryService inherited;
+ @Autowired @Mode(region=Region.WEST) FactoryService override;
+ @Autowired @Mode(region=Region.ALIAS) Service nonEnumField;
+ @Autowired @Mode(region=other.Region.EAST) Service wrongEnum;
+ @Autowired @Mode(region=Region.MISSING) Service unknown;
+ @Autowired @Mode(region=Region.NORTH) Service absent;
+ Region instance = Region.EAST;
+ @Autowired @Mode(region=instance.EAST) Service objectQualified;
+ @Autowired @Mode(region=Region.WEST) AmbiguousService ambiguous;
+ @Autowired @Mode(region=Region.WEST) AmbiguousService[] multiple;
+ @Autowired @Existing("stable") ControlService stable;
+ @Autowired @Existing(value="stable", count=3, enabled=false) ControlService alternate;
+}
+//- /p/AmbiguousImport.java
+package p;
+import q.Mode;
+import static q.Region.EAST;
+import static other.Region.EAST;
+import org.springframework.beans.factory.annotation.Autowired;
+class AmbiguousImport {
+ @Autowired @Mode(region=EAST) Service ambiguousImport;
+}
+"#,
+        );
+        let file = fx.file_by_path("/p/Consumer.java");
+        let markers = super::bean_markers(&fx.db, file.source);
+        let mut actual: Vec<_> = markers
+            .iter()
+            .filter(|m| {
+                m.direction == super::BeanMarkerDirection::ToBean
+                    && !matches!(m.name.as_str(), "ambiguous" | "multiple")
+            })
+            .map(|m| {
+                assert_eq!(m.targets.len(), 1, "{m:?}");
+                assert!(m.targets[0].resolved, "{m:?}");
+                (
+                    m.name.as_str(),
+                    m.targets[0].label.split(" · ").next().unwrap(),
+                )
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            [
+                ("alternate", "alternate"),
+                ("defaults", "east"),
+                ("disabled", "disabled"),
+                ("imported", "east"),
+                ("inherited", "inherited"),
+                ("north", "north"),
+                ("override", "override"),
+                ("qualified", "east"),
+                ("stable", "stable"),
+                ("west", "west"),
+            ]
+        );
+        for (name, resolved) in [("ambiguous", false), ("multiple", true)] {
+            let marker = markers
+                .iter()
+                .find(|m| m.name == name && m.direction == super::BeanMarkerDirection::ToBean)
+                .unwrap_or_else(|| panic!("{name}: {markers:?}"));
+            let mut labels: Vec<_> = marker
+                .targets
+                .iter()
+                .map(|target| {
+                    assert_eq!(target.resolved, resolved);
+                    target.label.split(" · ").next().unwrap()
+                })
+                .collect();
+            labels.sort_unstable();
+            assert_eq!(labels, ["first", "second"], "{name}");
+        }
+        let ambiguous = fx.file_by_path("/p/AmbiguousImport.java");
+        assert!(!super::bean_markers(&fx.db, ambiguous.source)
+            .iter()
+            .any(|m| m.direction == super::BeanMarkerDirection::ToBean));
     }
 
     #[test]
