@@ -2129,6 +2129,7 @@ class Consumer {
             encoding: None,
             replaced_jars: vec![],
             repackaged_jars: vec![],
+            artifact: None,
             spring_active_profiles: profiles,
             transitive_dependencies: false,
         };
