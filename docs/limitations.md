@@ -188,8 +188,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Other element types, nested collection-member completion and unknown-key checking remain
   unsupported. Shared HTTP contract and inherited-route type links use
   resolved Java type identities; unresolved unqualified references without an explicit import fall
-  back only to a unique source declaration. Contract method matching still uses name and parameter
-  count.
+  back only to a unique source declaration. Inherited route methods match resolved Java override
+  or hiding signatures, including generic substitution and erasure. Unresolved parameter types
+  are not guessed; the incomplete-type fallback only pairs parameterless methods. Framework
+  reflection-specific method discovery (such as all static hidden declarations) and transitive
+  interface contracts remain limited.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Maven
