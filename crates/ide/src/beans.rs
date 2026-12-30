@@ -334,6 +334,195 @@ fn qualifier_syntax_value(expr: &ast::Expr) -> Option<QualifierSyntaxValue> {
         .then(|| QualifierSyntaxValue::EnumReference(expr.syntax().text_range()))
 }
 
+/// A wildcard import's missing field is meaningful only with complete member
+/// metadata. Keep this proof local to the new Spring path: uncertain source
+/// Lombok members, unresolved supertypes, cycles, duplicate declarations and
+/// excessive hierarchies are not reasons to narrow a bean candidate.
+fn known_qualifier_field_hierarchy(
+    db: &dyn Db,
+    class: ClassId,
+    name: &str,
+    visiting: &mut Vec<ClassId>,
+    known: &mut Vec<ClassId>,
+) -> Option<()> {
+    if known.contains(&class) {
+        return Some(());
+    }
+    if visiting.len() >= 64 || known.len() >= 256 || visiting.contains(&class) {
+        return None;
+    }
+    let data = hir::class_header(db, class)?;
+    if data.is_source && hir::class_decl_file(db, class)?.text(db).contains("lombok") {
+        return None;
+    }
+    if data
+        .fields
+        .iter()
+        .filter(|field| field.name == name)
+        .count()
+        > 1
+    {
+        return None;
+    }
+    let supers = hir::class_supertypes(db, class);
+    if supers.len() != data.superclass.iter().count() + data.interfaces.len() {
+        return None;
+    }
+    visiting.push(class);
+    for ty in supers.iter() {
+        let Ty::Class(parent, _) = ty else {
+            return None;
+        };
+        known_qualifier_field_hierarchy(db, *parent, name, visiting, known)?;
+    }
+    visiting.pop();
+    known.push(class);
+    Some(())
+}
+
+/// Import declarations are outside any class body: protected members only
+/// participate within their package, and private members are not imported.
+fn qualifier_import_accessible(
+    db: &dyn Db,
+    flags: hir::Modifiers,
+    declaring: ClassId,
+    from: ClassId,
+) -> Option<bool> {
+    let declaring = declaring.binary_name(db);
+    let from = from.binary_name(db);
+    if declaring.contains('\\') || from.contains('\\') {
+        return None;
+    }
+    let same_package =
+        declaring.rsplit_once('/').map(|(pkg, _)| pkg) == from.rsplit_once('/').map(|(pkg, _)| pkg);
+    Some(match flags.visibility() {
+        hir::Visibility::Public => true,
+        hir::Visibility::Private => false,
+        hir::Visibility::Protected | hir::Visibility::Package => same_package,
+    })
+}
+
+fn qualifier_import_type_accessible(db: &dyn Db, mut owner: ClassId, from: ClassId) -> Option<()> {
+    let mut seen = Vec::new();
+    loop {
+        if seen.len() >= 64 || seen.contains(&owner) {
+            return None;
+        }
+        seen.push(owner);
+        let data = hir::class_header(db, owner)?;
+        if !qualifier_import_accessible(db, data.flags, owner, from)? {
+            return None;
+        }
+        if data.outer.is_none() {
+            return Some(());
+        }
+        owner = hir::outer_class(db, owner)?;
+    }
+}
+
+/// Spring marker inference does not establish the complete JPMS export/read
+/// graph. Keep wildcard qualifiers conservative in modules with a descriptor,
+/// even while it is being edited. Match known module ownership, or (when
+/// either file is unowned) a descriptor on the file's ancestor source path.
+/// Neither an unrelated module nor another window's loose descriptor counts.
+fn qualifier_wildcard_needs_module_visibility(db: &dyn Db, file: SourceFile) -> bool {
+    if !hir::has_module_info_file(db, file) {
+        return false;
+    }
+    let module = location(db, file.file_id(db)).0;
+    let dir = file.dir(db);
+    workspace(db).files(db).iter().any(|(_, entry)| {
+        let FileKind::Workspace {
+            module: descriptor_module,
+            ..
+        } = entry.kind
+        else {
+            return false;
+        };
+        if entry.source.name(db) != "module-info" {
+            return false;
+        }
+        match (module, descriptor_module) {
+            (Some(module), Some(descriptor_module)) => module == descriptor_module,
+            _ => base_db::dir_is_within(dir, entry.source.dir(db)),
+        }
+    })
+}
+
+/// Resolve a simple-name wildcard reference only from proved declarations.
+/// The ordinary expression resolver may choose a tentative first match or
+/// include a package/protected field inaccessible to an import declaration.
+fn unique_qualifier_wildcard_import(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    name: &str,
+) -> Option<hir::FieldId> {
+    if qualifier_wildcard_needs_module_visibility(db, file) {
+        return None;
+    }
+    let platform = hir::Platform::of_file(db, file);
+    let mut visiting = Vec::new();
+    let mut known = Vec::new();
+    let mut lexical = Some(class);
+    let mut owners = Vec::new();
+    while let Some(owner) = lexical {
+        if owners.len() >= 64 || owners.contains(&owner) {
+            return None;
+        }
+        owners.push(owner);
+        known_qualifier_field_hierarchy(db, owner, name, &mut visiting, &mut known)?;
+        // A lexical declaration (including an inherited field) shadows
+        // wildcard imports. Never assume an absent or different field is a
+        // valid qualifier when the resolver could have seen a partial graph.
+        match hir::inherited_field(db, platform, &Ty::class(owner), name) {
+            hir::InheritedField::None => {}
+            _ => return None,
+        }
+        lexical = if hir::class_header(db, owner)?.outer.is_some() {
+            Some(hir::outer_class(db, owner)?)
+        } else {
+            None
+        };
+    }
+    let imports = hir::file_scope(db, file);
+    let mut matched = None;
+    for import in imports
+        .static_imports()
+        .filter(|import| import.is_on_demand)
+    {
+        let owner = hir::resolve_import_class_visible(db, file, &import.segments)?;
+        qualifier_import_type_accessible(db, owner, class)?;
+        known_qualifier_field_hierarchy(db, owner, name, &mut visiting, &mut known)?;
+        match hir::inherited_field(db, platform, &Ty::class(owner), name) {
+            hir::InheritedField::None => {}
+            hir::InheritedField::Ambiguous => return None,
+            hir::InheritedField::One(candidate) => {
+                let flags = hir::field_flags(db, candidate.id)?;
+                if flags.is_static()
+                    && qualifier_import_accessible(db, flags, candidate.id.class, class)?
+                {
+                    if matched.is_some_and(|field| field != candidate.id) {
+                        return None;
+                    }
+                    // Another import of the same declaration is harmless.
+                    matched = Some(candidate.id);
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn qualifier_enum_field(db: &dyn Db, field: hir::FieldId) -> Option<QualifierValue> {
+    if !hir::field_data(db, field)?.is_enum_constant()
+        || class_data(db, field.class)?.kind != hir::ClassKind::Enum
+    {
+        return None;
+    }
+    Some(QualifierValue::Enum(field))
+}
+
 /// A direct enum constant reference must resolve to the actual enum field.
 /// A static final field of enum type (an alias), an unresolved or ambiguous
 /// name, and an enum constant from the wrong enum never prove a match.
@@ -348,6 +537,21 @@ fn qualifier_enum_value(
         ast::Expr::FieldAccess(access) => access.name_ref()?,
         _ => return None,
     };
+    // An explicit single static import shadows on-demand imports. In
+    // its absence, use our bounded proof instead of the general resolver,
+    // which also considers inaccessible package/protected static fields.
+    if matches!(expr, ast::Expr::NameExpr(_))
+        && !hir::file_scope(db, file).static_imports().any(|import| {
+            !import.is_on_demand
+                && import
+                    .segments
+                    .last()
+                    .is_some_and(|last| *last == name.text())
+        })
+    {
+        let field = unique_qualifier_wildcard_import(db, file, class, name.text().as_str())?;
+        return qualifier_enum_field(db, field);
+    }
     let inference = hir::infer_annotation_value(db, file, class, expr);
     if !inference.diagnostics().is_empty() {
         return None;
@@ -376,9 +580,9 @@ fn qualifier_enum_value(
             }
         }
         ast::Expr::NameExpr(_) => {
-            // Require an explicit, unambiguous static import for an
-            // unqualified reference. Incomplete on-demand imports may make
-            // the general expression resolver choose a tentative candidate.
+            // Explicit single imports shadow on-demand imports. For an
+            // on-demand reference, separately prove unique, accessible field
+            // identity through complete lexical and imported hierarchies.
             let imports = hir::file_scope(db, file);
             let mut matched = false;
             for import in imports
@@ -2368,6 +2572,298 @@ class AmbiguousImport {
         assert!(!super::bean_markers(&fx.db, ambiguous.source)
             .iter()
             .any(|m| m.direction == super::BeanMarkerDirection::ToBean));
+    }
+
+    #[test]
+    fn spring_enum_qualifiers_resolve_only_proven_static_on_demand_constants() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/Object.java
+package java.lang; public class Object {}
+//- /java/lang/Enum.java
+package java.lang; public abstract class Enum<E extends Enum<E>> {}
+//- /java/lang/String.java
+package java.lang; public final class String {}
+//- /java/lang/annotation/Annotation.java
+package java.lang.annotation; public interface Annotation {}
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation; public @interface Qualifier { String value() default ""; }
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation; public @interface Autowired {}
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype; public @interface Component { String value() default ""; }
+//- /q/Region.java
+package q; public enum Region { EAST, WEST, NORTH }
+//- /competing/VisibleBase.java
+package competing; public class VisibleBase { public static final int EAST=1; }
+//- /competing/Inherited.java
+package competing; public class Inherited extends VisibleBase {}
+//- /competing/Hidden.java
+package competing; public class Hidden { private static final int EAST=1; static final int WEST=2; protected static final int NORTH=3; }
+//- /competing/OtherBase.java
+package competing; public class OtherBase { public static final int SOUTH=1; }
+//- /competing/NoConflict.java
+package competing; public class NoConflict extends OtherBase {}
+//- /competing/Instance.java
+package competing; public class Instance { public int EAST; }
+//- /competing/Hides.java
+package competing; public class Hides extends VisibleBase { public int EAST; }
+//- /competing/Left.java
+package competing; public interface Left { int EAST=1; }
+//- /competing/Right.java
+package competing; public interface Right { int EAST=2; }
+//- /competing/Both.java
+package competing; public class Both implements Left,Right {}
+//- /competing/Incomplete.java
+package competing; public class Incomplete extends Missing {}
+//- /competing/CyclicA.java
+package competing; public class CyclicA extends CyclicB {}
+//- /competing/CyclicB.java
+package competing; public class CyclicB extends CyclicA {}
+//- /wild/Mode.java
+package wild;
+import static q.Region.*;
+import static competing.NoConflict.*;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Mode { q.Region region() default EAST; }
+//- /wild/Service.java
+package wild; public interface Service {}
+//- /wild/Beans.java
+package wild;
+import static q.Region.*;
+import org.springframework.stereotype.Component;
+@Component @Mode class East implements Service {}
+@Component @Mode(region=WEST) class West implements Service {}
+@Component @Mode(region=NORTH) class North implements Service {}
+//- /wild/Consumer.java
+package wild;
+import static q.Region.*;
+import static q.Region.*;
+import static competing.Hidden.*;
+import static competing.NoConflict.*;
+import static competing.Instance.*;
+import static competing.Hides.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class Consumer {
+ @Autowired @Mode Service defaults;
+ @Autowired @Mode(region=EAST) Service east;
+ @Autowired @Mode(region=WEST) Service west;
+ @Autowired @Mode(region=NORTH) Service north;
+}
+//- /wild/ExplicitWins.java
+package wild;
+import static q.Region.EAST;
+import static competing.Inherited.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class ExplicitWins { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/InheritedConflict.java
+package wild;
+import static q.Region.*;
+import static competing.Inherited.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class InheritedConflict { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/AmbiguousOwner.java
+package wild;
+import static q.Region.*;
+import static competing.Both.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class AmbiguousOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/MissingOwner.java
+package wild;
+import static q.Region.*;
+import static competing.DoesNotExist.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class MissingOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/IncompleteOwner.java
+package wild;
+import static q.Region.*;
+import static competing.Incomplete.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class IncompleteOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/CyclicOwner.java
+package wild;
+import static q.Region.*;
+import static competing.CyclicA.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class CyclicOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/LexicalConflict.java
+package wild;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class LexicalConflict extends competing.VisibleBase { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/LexicalIncomplete.java
+package wild;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class LexicalIncomplete extends Missing { @Autowired @Mode(region=EAST) Service target; }
+//- /competing/SamePackageProtected.java
+package competing;
+import static q.Region.*;
+import static competing.Hidden.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class SamePackageProtected { @Autowired @wild.Mode(region=NORTH) wild.Service target; }
+"#,
+        );
+        let targets = |path: &str| {
+            let file = fx.file_by_path(path);
+            let markers = super::bean_markers(&fx.db, file.source);
+            let mut actual: Vec<_> = markers
+                .iter()
+                .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
+                .map(|m| {
+                    assert_eq!(m.targets.len(), 1, "{m:?}");
+                    assert!(m.targets[0].resolved, "{m:?}");
+                    (
+                        m.name.to_string(),
+                        m.targets[0].label.split(" · ").next().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            actual.sort_unstable();
+            actual
+        };
+        assert_eq!(
+            targets("/wild/Consumer.java"),
+            [
+                ("defaults".into(), "east".into()),
+                ("east".into(), "east".into()),
+                ("north".into(), "north".into()),
+                ("west".into(), "west".into())
+            ]
+        );
+        assert_eq!(
+            targets("/wild/ExplicitWins.java"),
+            [("target".into(), "east".into())]
+        );
+        for path in [
+            "/wild/InheritedConflict.java",
+            "/wild/AmbiguousOwner.java",
+            "/wild/MissingOwner.java",
+            "/wild/IncompleteOwner.java",
+            "/wild/CyclicOwner.java",
+            "/wild/LexicalConflict.java",
+            "/wild/LexicalIncomplete.java",
+            "/competing/SamePackageProtected.java",
+        ] {
+            assert!(targets(path).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn spring_enum_wildcards_remain_conservative_in_named_modules() {
+        use base_db::{salsa::Setter, workspace, FileEntry, FileKind, ModuleId, SourceRootKind};
+        use std::sync::Arc;
+
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /named/module-info.java
+module sample {}
+//- /java/lang/Object.java
+package java.lang; public class Object {}
+//- /java/lang/Enum.java
+package java.lang; public abstract class Enum<E extends Enum<E>> {}
+//- /java/lang/String.java
+package java.lang; public final class String {}
+//- /java/lang/annotation/Annotation.java
+package java.lang.annotation; public interface Annotation {}
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation; public @interface Qualifier { String value() default ""; }
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation; public @interface Autowired {}
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype; public @interface Component { String value() default ""; }
+//- /q/Region.java
+package q; public enum Region { EAST }
+//- /q/Mode.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Mode { Region region() default Region.EAST; }
+//- /demo/Service.java
+package demo; public interface Service {}
+//- /demo/Beans.java
+package demo;
+import q.*;
+import org.springframework.stereotype.Component;
+@Component @Mode(region=Region.EAST) class East implements Service {}
+//- /named/demo/Consumer.java
+package demo;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class Consumer { @Autowired @q.Mode(region=EAST) Service target; }
+//- /named/demo/ExplicitConsumer.java
+package demo;
+import static q.Region.EAST;
+import org.springframework.beans.factory.annotation.Autowired;
+class ExplicitConsumer { @Autowired @q.Mode(region=EAST) Service target; }
+//- /other-window/module-info.java
+// Descriptor is incomplete and unowned in the shared daemon.
+//- /ordinary/demo/OtherModule.java
+package demo;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class OtherModule { @Autowired @q.Mode(region=EAST) Service target; }
+"#,
+        );
+        let consumer = fx.file_by_path("/named/demo/Consumer.java").source;
+        let explicit = fx.file_by_path("/named/demo/ExplicitConsumer.java").source;
+        let descriptor = fx.file_by_path("/named/module-info.java").source;
+        let other = fx.file_by_path("/ordinary/demo/OtherModule.java").source;
+        // An unrelated named or incomplete descriptor in another directory
+        // must not affect a loose file's qualifier markers.
+        assert!(!super::qualifier_wildcard_needs_module_visibility(
+            &fx.db, other
+        ));
+        assert!(super::bean_markers(&fx.db, other).iter().any(|marker| {
+            marker.direction == super::BeanMarkerDirection::ToBean
+                && marker.targets.len() == 1
+                && marker.targets[0].resolved
+        }));
+        assert!(!super::bean_markers(&fx.db, consumer)
+            .iter()
+            .any(|marker| marker.direction == super::BeanMarkerDirection::ToBean));
+        let markers = super::bean_markers(&fx.db, explicit);
+        assert!(markers.iter().any(|marker| {
+            marker.direction == super::BeanMarkerDirection::ToBean
+                && marker.targets.len() == 1
+                && marker.targets[0].resolved
+        }));
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        for (source, module) in [(descriptor, 0), (consumer, 0), (other, 1)] {
+            files.insert(
+                source.file_id(&fx.db),
+                FileEntry {
+                    source,
+                    kind: FileKind::Workspace {
+                        module: Some(ModuleId(module)),
+                        root: SourceRootKind::Main,
+                    },
+                },
+            );
+        }
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+        // The still-unowned, incomplete descriptor belongs to a different
+        // directory; it must not suppress a file with known module ownership.
+        // The descriptor ownership check is file-based: an unrelated
+        // ordinary classpath module is unaffected.
+        assert!(super::qualifier_wildcard_needs_module_visibility(
+            &fx.db, consumer
+        ));
+        assert!(!super::qualifier_wildcard_needs_module_visibility(
+            &fx.db, other
+        ));
     }
 
     #[test]
