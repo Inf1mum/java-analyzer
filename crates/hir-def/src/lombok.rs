@@ -346,8 +346,8 @@ fn boolean_property(name: &str) -> Option<&str> {
     .then_some(rest)
 }
 
-pub(crate) fn getter_name(field: &FieldData) -> Name {
-    if is_boolean(&field.ty) {
+fn getter_name(field: &FieldData, no_is_prefix: bool) -> Name {
+    if is_boolean(&field.ty) && !no_is_prefix {
         match boolean_property(&field.name) {
             Some(_) => field.name.clone(),
             None => Name::new(format!("is{}", capitalize(&field.name))),
@@ -357,16 +357,31 @@ pub(crate) fn getter_name(field: &FieldData) -> Name {
     }
 }
 
-pub(crate) fn setter_name(field: &FieldData) -> Name {
-    let property = match boolean_property(&field.name) {
-        Some(rest) if is_boolean(&field.ty) => rest.to_owned(),
+fn accessor_suffix(field: &FieldData, no_is_prefix: bool) -> String {
+    match boolean_property(&field.name) {
+        Some(rest) if is_boolean(&field.ty) && !no_is_prefix => rest.to_owned(),
         _ => capitalize(&field.name),
-    };
-    Name::new(format!("set{property}"))
+    }
 }
 
-fn with_name(field: &FieldData) -> Name {
-    Name::new(format!("with{}", capitalize(&field.name)))
+fn setter_name(field: &FieldData, no_is_prefix: bool) -> Name {
+    Name::new(format!("set{}", accessor_suffix(field, no_is_prefix)))
+}
+
+fn with_name(field: &FieldData, no_is_prefix: bool) -> Name {
+    Name::new(format!("with{}", accessor_suffix(field, no_is_prefix)))
+}
+
+// Accessor rename/reference handling needs the same per-file boolean naming
+// convention as member synthesis. Avoid querying config for non-boolean fields.
+fn no_is_prefix_in_class(
+    db: &dyn base_db::Db,
+    class: crate::data::ClassId,
+    field: &FieldData,
+) -> bool {
+    is_boolean(&field.ty)
+        && crate::index::class_source_file(db, class)
+            .is_some_and(|file| crate::index::lombok_config(db, file.dir(db).clone()).no_is_prefix)
 }
 
 /// 从字段合成出来的访问器的种类（名字怎样由字段名推出来）。
@@ -385,12 +400,25 @@ pub enum AccessorKind {
 impl AccessorKind {
     /// 合成方法 `method` 是字段 `field` 的哪种访问器。
     pub fn of(field: &FieldData, method: &MethodData) -> Option<AccessorKind> {
+        Self::of_with_config(field, method, false)
+    }
+
+    pub fn of_in_class(
+        db: &dyn base_db::Db,
+        class: crate::data::ClassId,
+        field: &FieldData,
+        method: &MethodData,
+    ) -> Option<Self> {
+        Self::of_with_config(field, method, no_is_prefix_in_class(db, class, field))
+    }
+
+    fn of_with_config(field: &FieldData, method: &MethodData, no_is_prefix: bool) -> Option<Self> {
         let arity = method.params.len();
-        if arity == 0 && method.name == getter_name(field) {
+        if arity == 0 && method.name == getter_name(field, no_is_prefix) {
             Some(AccessorKind::Getter)
-        } else if arity == 1 && method.name == setter_name(field) {
+        } else if arity == 1 && method.name == setter_name(field, no_is_prefix) {
             Some(AccessorKind::Setter)
-        } else if arity == 1 && method.name == with_name(field) {
+        } else if arity == 1 && method.name == with_name(field, no_is_prefix) {
             Some(AccessorKind::Wither)
         } else if arity <= 1 && method.name == field.name {
             Some(AccessorKind::SameName)
@@ -401,10 +429,23 @@ impl AccessorKind {
 
     /// 字段（按它的名字和类型）对应的这种访问器的名字。
     pub fn name_for(self, field: &FieldData) -> Name {
+        self.name_for_with_config(field, false)
+    }
+
+    pub fn name_for_in_class(
+        self,
+        db: &dyn base_db::Db,
+        class: crate::data::ClassId,
+        field: &FieldData,
+    ) -> Name {
+        self.name_for_with_config(field, no_is_prefix_in_class(db, class, field))
+    }
+
+    fn name_for_with_config(self, field: &FieldData, no_is_prefix: bool) -> Name {
         match self {
-            AccessorKind::Getter => getter_name(field),
-            AccessorKind::Setter => setter_name(field),
-            AccessorKind::Wither => with_name(field),
+            AccessorKind::Getter => getter_name(field, no_is_prefix),
+            AccessorKind::Setter => setter_name(field, no_is_prefix),
+            AccessorKind::Wither => with_name(field, no_is_prefix),
             AccessorKind::SameName => field.name.clone(),
         }
     }
@@ -412,15 +453,34 @@ impl AccessorKind {
     /// 反推：要让这种访问器叫 `accessor`，字段应当叫什么。推不出来（前缀不对、
     /// 剩下的部分为空）时返回 `None`。`field` 提供类型和原来的命名风格。
     pub fn field_name_for(self, field: &FieldData, accessor: &str) -> Option<Name> {
+        self.field_name_for_with_config(field, accessor, false)
+    }
+
+    pub fn field_name_for_in_class(
+        self,
+        db: &dyn base_db::Db,
+        class: crate::data::ClassId,
+        field: &FieldData,
+        accessor: &str,
+    ) -> Option<Name> {
+        self.field_name_for_with_config(field, accessor, no_is_prefix_in_class(db, class, field))
+    }
+
+    fn field_name_for_with_config(
+        self,
+        field: &FieldData,
+        accessor: &str,
+        no_is_prefix: bool,
+    ) -> Option<Name> {
         let rest = match self {
             AccessorKind::SameName => return Some(Name::new(accessor)),
             AccessorKind::Getter => accessor
                 .strip_prefix("get")
-                .filter(|_| !is_boolean(&field.ty))
+                .filter(|_| !is_boolean(&field.ty) || no_is_prefix)
                 .or_else(|| {
                     accessor
                         .strip_prefix("is")
-                        .filter(|_| is_boolean(&field.ty))
+                        .filter(|_| is_boolean(&field.ty) && !no_is_prefix)
                 }),
             AccessorKind::Setter => accessor.strip_prefix("set"),
             AccessorKind::Wither => accessor.strip_prefix("with"),
@@ -448,7 +508,7 @@ impl AccessorKind {
                 name: candidate.clone(),
                 ..field.clone()
             };
-            self.name_for(&renamed) == accessor
+            self.name_for_with_config(&renamed, no_is_prefix) == accessor
         })
     }
 }
@@ -465,7 +525,7 @@ pub struct LombokConfig {
     pub fluent: Option<bool>,
     /// `lombok.accessors.prefix`（`+=` 追加、`-=` 删除、`clear` 清空）
     pub prefixes: Vec<String>,
-    /// `lombok.getter.noIsPrefix`：boolean 字段的 getter 也用 `get` 前缀
+    /// `lombok.getter.noIsPrefix`：boolean 字段的 getter、setter、wither 命名同普通字段
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
     pub log_field_name: Option<String>,
@@ -564,7 +624,9 @@ impl LombokConfig {
                 }
                 ("lombok.accessors.prefix", '-') => self.prefixes.retain(|p| p != value),
                 ("lombok.accessors.prefix", '=') => self.prefixes = vec![value.to_owned()],
-                ("lombok.getter.noisprefix", '=') => self.no_is_prefix = flag,
+                ("lombok.getter.noisprefix", '=') => {
+                    self.no_is_prefix = raw.eq_ignore_ascii_case("true")
+                }
                 ("lombok.log.fieldname", '=') if !value.is_empty() => {
                     self.log_field_name = Some(value.to_owned())
                 }
@@ -1816,10 +1878,8 @@ pub(crate) fn apply(
         if let Some(bits) = getter.and_then(Level::bits) {
             let name = if style.fluent {
                 property.name.clone()
-            } else if config.no_is_prefix && is_boolean(&property.ty) {
-                Name::new(format!("get{}", capitalize(&property.name)))
             } else {
-                getter_name(&property)
+                getter_name(&property, config.no_is_prefix)
             };
             if !declared(data, &name, 0) {
                 data.methods.push(method(
@@ -1836,7 +1896,7 @@ pub(crate) fn apply(
             let name = if style.fluent {
                 property.name.clone()
             } else {
-                setter_name(&property)
+                setter_name(&property, config.no_is_prefix)
             };
             if !declared(data, &name, 1) {
                 // 链式设置方法返回 `this`；静态字段的设置方法没有 `this` 可返回
@@ -1857,8 +1917,15 @@ pub(crate) fn apply(
         // 有初值的 final 字段没法 with
         let withable = !is_static && !(field.flags.is_final() && initialized(*idx));
         if let Some(bits) = wither.and_then(Level::bits).filter(|_| withable) {
-            let name = with_name(&property);
-            if !declared(data, &name, 1) {
+            let name = with_name(&property, config.no_is_prefix);
+            // Lombok checks both withReady and withIsReady before generating the
+            // default wither for boolean isReady, but only withIsReady when
+            // noIsPrefix is set.
+            let alternate_exists = !config.no_is_prefix
+                && is_boolean(&property.ty)
+                && boolean_property(&property.name).is_some()
+                && declared(data, &with_name(&property, true), 1);
+            if !alternate_exists && !declared(data, &name, 1) {
                 data.methods.push(method(
                     name,
                     vec![field_param(field)],
@@ -2440,6 +2507,100 @@ mod tests {
                 "set$y/1", "set1/1", "setIs/1", "setIs2/1", "setIsx/1", "set_x/1",
             ]
         );
+    }
+
+    #[test]
+    fn boolean_accessor_names_follow_no_is_prefix() {
+        // Signatures independently checked with Lombok 1.18.48 and javap.
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(
+                r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                    boolean isReady;
+                    boolean is1;
+                    Boolean isBoxed;
+                    boolean enabled;
+                    boolean islower;
+                    @lombok.experimental.Accessors(prefix = "m") boolean mIsRunning;
+                    @lombok.experimental.Accessors(fluent = true) boolean isFluent;
+                }"#,
+            )
+            .tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            let mut methods: Vec<_> = tree.classes[0]
+                .methods
+                .iter()
+                .filter(|m| !m.is_constructor)
+                .map(|m| format!("{}/{}", m.name, m.params.len()))
+                .collect();
+            methods.sort();
+            methods
+        };
+        let default = [
+            "getIsBoxed/0",
+            "is1/0",
+            "isEnabled/0",
+            "isFluent/0",
+            "isFluent/1",
+            "isIslower/0",
+            "isReady/0",
+            "isRunning/0",
+            "set1/1",
+            "setEnabled/1",
+            "setIsBoxed/1",
+            "setIslower/1",
+            "setReady/1",
+            "setRunning/1",
+            "with1/1",
+            "withEnabled/1",
+            "withFluent/1",
+            "withIsBoxed/1",
+            "withIslower/1",
+            "withReady/1",
+            "withRunning/1",
+        ];
+        let configured = [
+            "getEnabled/0",
+            "getIs1/0",
+            "getIsBoxed/0",
+            "getIsReady/0",
+            "getIsRunning/0",
+            "getIslower/0",
+            "isFluent/0",
+            "isFluent/1",
+            "setEnabled/1",
+            "setIs1/1",
+            "setIsBoxed/1",
+            "setIsReady/1",
+            "setIsRunning/1",
+            "setIslower/1",
+            "withEnabled/1",
+            "withIs1/1",
+            "withIsBoxed/1",
+            "withIsFluent/1",
+            "withIsReady/1",
+            "withIsRunning/1",
+            "withIslower/1",
+        ];
+        let mut config = super::LombokConfig::default();
+        assert_eq!(parse(&config), default);
+        config.apply_file("lombok.getter.noIsPrefix = true");
+        assert_eq!(parse(&config), configured);
+        config.apply_file("clear LOMBOK.GETTER.NOISPREFIX");
+        assert_eq!(parse(&config), default);
+        config.apply_file("lombok.getter.noIsPrefix = true");
+        config.apply_file(r#"lombok.getter.noIsPrefix = "true""#);
+        assert_eq!(parse(&config), default);
+    }
+
+    #[test]
+    fn alternate_boolean_wither_blocks_generation() {
+        let methods = methods_of(
+            "@lombok.With @lombok.AllArgsConstructor class A { boolean isReady; A withIsReady(boolean value) { return this; } }",
+            "A",
+        );
+        // Lombok checks the alternate spelling, even though it would normally
+        // generate withReady(boolean).
+        assert_eq!(methods, ["<init>/1", "withIsReady/1"]);
     }
 
     #[test]
