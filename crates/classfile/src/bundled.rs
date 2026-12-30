@@ -9,14 +9,16 @@ use std::{
 };
 
 use rayon::prelude::*;
-use rkyv::{rancor, Archive, Deserialize, Serialize};
 use rustc_hash::FxHashMap;
 
-use crate::{
-    cache::{self, file_key},
-    container::JarContainer,
+use crate::container::JarContainer;
+#[cfg(feature = "disk-cache")]
+use {
+    crate::cache::{self, file_key},
+    rkyv::{rancor, Archive, Deserialize, Serialize},
 };
 
+#[cfg(feature = "disk-cache")]
 const FORMAT_VERSION: u32 = 1;
 
 /// The jar of a module.
@@ -27,7 +29,8 @@ pub struct PackagedJar<'a> {
 }
 
 /// What a [`PackagedJar`] has. Without anonymous and local classes: no source can name them.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "disk-cache", derive(Archive, Serialize, Deserialize))]
 pub struct Bundled {
     /// Classes that are from none of the libraries
     pub added: Vec<String>,
@@ -166,6 +169,7 @@ fn name_key(name: &str) -> u64 {
     hasher.finish()
 }
 
+#[cfg(feature = "disk-cache")]
 fn cache_path(jar: &PackagedJar) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     FORMAT_VERSION.hash(&mut hasher);
@@ -176,15 +180,33 @@ fn cache_path(jar: &PackagedJar) -> Option<PathBuf> {
     Some(cache::cache_dir()?.join(format!("{:016x}.jar", hasher.finish())))
 }
 
+#[cfg(feature = "disk-cache")]
 fn read_cache(path: &Path) -> Option<Bundled> {
     let bytes = cache::read_aligned(path)?;
     rkyv::from_bytes::<Bundled, rancor::Error>(&bytes).ok()
 }
 
+#[cfg(feature = "disk-cache")]
 fn write_cache(path: &Path, bundled: &Bundled) -> std::io::Result<()> {
     let bytes = rkyv::to_bytes::<rancor::Error>(bundled)
         .map_err(|err| std::io::Error::other(err.to_string()))?;
     cache::replace_file(path, &bytes)
+}
+
+/// Without the disk cache every jar is compared again.
+#[cfg(not(feature = "disk-cache"))]
+fn cache_path(_: &PackagedJar) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(feature = "disk-cache"))]
+fn read_cache(_: &Path) -> Option<Bundled> {
+    None
+}
+
+#[cfg(not(feature = "disk-cache"))]
+fn write_cache(_: &Path, _: &Bundled) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -222,6 +244,7 @@ mod tests {
         assert_eq!(bundled.libraries, [0]);
     }
 
+    #[cfg(feature = "disk-cache")]
     #[test]
     fn a_broken_cache_file_is_not_read() {
         let dir = std::env::temp_dir().join(format!("ja-bundled-{}", std::process::id()));
