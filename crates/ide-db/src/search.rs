@@ -1041,17 +1041,18 @@ pub fn find_references_with_docs(
     search(db, scope, def, true, None, false)
 }
 
-/// The usages of `def` in every window, as [`find_references_with_docs`]. With `by_module` without
+/// The usages of `def` in `window`, as [`find_references_with_docs`]. With `by_module` without
 /// parsing the files of modules that cannot use it, for a number that is shown: a call on a class that the module of the file
 /// does not depend on, reached through the signature of a jar, is missing, so anything that lists
 /// usages, or changes or removes code, has to pass `false`. `only` limits the search to these files.
 pub fn find_usages(
     db: &dyn Db,
+    window: WindowScope,
     def: &Definition,
     only: Option<&[SourceFile]>,
     by_module: bool,
 ) -> Vec<Reference> {
-    search(db, WindowScope::All, def, true, only, by_module)
+    search(db, window, def, true, only, by_module)
 }
 
 fn search(
