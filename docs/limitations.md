@@ -324,6 +324,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   supported in logpoint expressions; qualified, generic, compound and increment/decrement writes
   remain unsupported. Code fragments support partially sized arrays but assign only to their own
   declared variables (not array elements or fields).
+  The explicit debug console (`repl`) accepts one simple `=` assignment to a program local,
+  field or array element. It uses debugger write semantics (JDWP does not expose final-local
+  modifiers), rejects final fields, and does not enable compound or nested program assignments,
+  increments, or writes in watches and hover.
   Qualified `Interface.super.method(...)` can invoke an unambiguous public default from a
   resolved direct superinterface without virtual dispatch; qualified enclosing-class
   `Outer.super`, private interface-super methods, and uncertain inherited or overloaded
