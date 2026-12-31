@@ -1661,7 +1661,7 @@ impl<'a> Analysis<'a> {
         };
         let Some(param) = params.params().find(|p| {
             p.name()
-                .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+                .is_some_and(|n| n.syntax().text_range() == self.result.local_decl_range(id))
         }) else {
             return false;
         };
