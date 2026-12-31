@@ -805,6 +805,7 @@ impl Analysis {
         self.with_db(|db| {
             let files = workspace(db).files(db).workspace_files();
             warm_source_declarations(db, &files, source_warmup_workers(files.len()));
+            hir::save_declarations_cache(db);
             let symbols = ide_db::symbol_index::source_symbol_index(db, WindowScope::All).len();
             for platform in hir::Platform::all(db) {
                 ide_db::symbol_index::source_type_index(db, platform, WindowScope::All);

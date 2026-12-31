@@ -35,6 +35,8 @@ pub struct UserConfig {
     pub download_sources: Option<bool>,
     /// 没有源码的依赖库类生成桩代码时反编译方法体；不设置时开启
     pub decompiler: Option<bool>,
+    /// 重新打开工程时从磁盘恢复源码声明，不再逐个文件重新解析；不设置时开启
+    pub persist_declarations: Option<bool>,
     /// 格式化的代码风格，键和 `.editorconfig` 里的相同（`indent_size`、`ij_java_brace_style`……），
     /// 值可以是字符串、数字或布尔值。覆盖编辑器传来的缩进设置，工程里的 `.editorconfig` 又覆盖它
     pub format: serde_json::Map<String, serde_json::Value>,
@@ -444,6 +446,12 @@ impl Config {
             local_repository: self.user.maven.local_repository.clone(),
             profiles: self.user.maven.profiles.clone(),
         });
+    }
+
+    /// 按这份配置开关源码声明的磁盘缓存。进程级的开关由引擎窗口的配置决定，
+    /// 和 Maven 设置一样，别的窗口改配置不影响已经生效的开关。
+    pub fn apply_declarations_cache(&self) {
+        hir::set_declarations_cache_enabled(self.user.persist_declarations.unwrap_or(true));
     }
 
     pub fn load_options(&self) -> LoadOptions {

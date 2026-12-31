@@ -334,7 +334,7 @@ fn capitalize(name: &str) -> String {
 // Lombok capitalizes Java UTF-16 code units, not a Unicode string's
 // full uppercase expansion. Java's simple uppercase/titlecase mappings
 // differ from Rust's full uppercase for a handful of BMP characters.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Capitalization {
     #[default]
     Basic,
@@ -618,7 +618,7 @@ const SYNTHETIC_PUBLIC: Modifiers = Modifiers(Modifiers::PUBLIC | Modifiers::SYN
 
 /// `lombok.config` 里影响生成成员签名的配置项：源文件所在目录往上的各个 `lombok.config`
 /// 叠加后的结果（见 [`crate::index::lombok_config`]）。
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Debug)]
 pub struct LombokConfig {
     /// `lombok.accessors.chain`
     pub chain: Option<bool>,

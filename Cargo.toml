@@ -48,6 +48,7 @@ memmap2 = "0.9"
 miniz_oxide = "0.9"
 mimalloc = { version = "0.1", default-features = false }
 notify = "6"
+postcard = { version = "1", features = ["alloc"] }
 rayon = "1"
 rkyv = "0.8"
 rowan = "0.16"

@@ -70,6 +70,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "hir-def/index.rs::sorted_workspace_files",
             "hir-def/index.rs::source_class_index_tracked",
             "hir-def/library_decls.rs::library_source_index_tracked",
+            "hir-def/persist.rs::save_declarations_cache",
             "ide-db/diamond.rs::files_with_diamond_bodies",
             "ide-db/search.rs::files_naming",
             "ide-db/symbol_index.rs::binary_class_index",

@@ -214,6 +214,10 @@ pub fn workspace_chunk_count(db: &dyn Db) -> u32 {
 /// 文件的签名级摘要。方法体内的编辑不会改变返回值，salsa 因此不会让下游失效。
 #[salsa::tracked(returns(clone))]
 pub fn item_tree(db: &dyn Db, file: SourceFile) -> Arc<ItemTree> {
+    #[cfg(feature = "disk-cache")]
+    if let Some(tree) = crate::persist::restored_tree(db, file) {
+        return tree;
+    }
     item_tree_and_map(db, file).0
 }
 

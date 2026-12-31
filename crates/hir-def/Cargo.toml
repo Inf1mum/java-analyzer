@@ -6,13 +6,16 @@ license.workspace = true
 
 [features]
 default = ["disk-cache"]
-disk-cache = ["base-db/disk-cache", "classfile/disk-cache"]
+disk-cache = ["dep:dirs", "dep:postcard", "dep:serde", "base-db/disk-cache", "classfile/disk-cache"]
 
 [dependencies]
 base-db = { path = "../base-db", default-features = false }
 classfile = { path = "../classfile", default-features = false }
+dirs = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
 rustc-hash.workspace = true
 salsa.workspace = true
-smol_str.workspace = true
+serde = { workspace = true, features = ["rc"], optional = true }
+smol_str = { workspace = true, features = ["serde"] }
 syntax.workspace = true
 tracing.workspace = true

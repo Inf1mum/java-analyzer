@@ -1452,6 +1452,7 @@ impl GlobalState {
                     // 这样随后触发的工程重载会用新引擎的设置。
                     self.config = config.clone();
                     config.apply_project_model_settings();
+                    config.apply_declarations_cache();
                     if let Some(&lang) = self.client_langs.get(&next) {
                         base_db::set_lang(lang);
                     }
@@ -1626,6 +1627,7 @@ impl GlobalState {
             self.engine_client = Some(client);
             self.engine_config = config.clone();
             config.apply_project_model_settings();
+            config.apply_declarations_cache();
         }
         let engine_reload = was_engine && config.project_model_differs_from(&previous_engine);
         // 没有声明根的窗口不带来工程：daemon 的当前目录是最早那个窗口的，和它无关
@@ -3381,6 +3383,7 @@ impl GlobalState {
             .take()
             .unwrap_or_else(|| self.engine_config.clone());
         load_config.apply_project_model_settings();
+        load_config.apply_declarations_cache();
         let options = load_config.load_options();
         let fallback_encoding = load_config.fallback_encoding();
         let excluded_folders = project_model::excluded_folders(&self.roots, &options);

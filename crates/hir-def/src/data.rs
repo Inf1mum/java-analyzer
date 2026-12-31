@@ -209,6 +209,7 @@ pub struct TypeParamId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum ClassKind {
     Class,
     Interface,
@@ -218,6 +219,7 @@ pub enum ClassKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum Visibility {
     Public,
     Protected,
@@ -227,6 +229,7 @@ pub enum Visibility {
 
 /// 修饰符位集合。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct Modifiers(pub u32);
 
 impl Modifiers {
@@ -373,6 +376,7 @@ impl Modifiers {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum PrimitiveType {
     Boolean,
     Byte,
@@ -443,12 +447,14 @@ impl PrimitiveType {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct PathSegment {
     pub name: Name,
     pub args: Vec<TypeRef>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum WildcardBound {
     Unbounded,
     Extends(Box<TypeRef>),
@@ -457,6 +463,7 @@ pub enum WildcardBound {
 
 /// 签名里出现的类型，尚未绑定到具体的类型系统对象。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum TypeRef {
     Primitive(PrimitiveType),
     Void,
@@ -532,6 +539,7 @@ impl TypeRef {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct TypeParamData {
     pub name: Name,
     pub bounds: Vec<TypeRef>,
@@ -541,6 +549,7 @@ pub struct TypeParamData {
 pub type DeclIdx = u32;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldData {
     pub name: Name,
     pub ty: TypeRef,
@@ -552,6 +561,7 @@ pub struct FieldData {
 
 /// class 文件里字段的常量值。浮点数按位存放，以便比较和哈希。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum FieldConstant {
     Int(i32),
     Long(i64),
@@ -568,6 +578,7 @@ impl FieldData {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParamData {
     /// 二进制方法可能拿不到参数名
     pub name: Option<Name>,
@@ -577,6 +588,7 @@ pub struct ParamData {
 
 /// 空值注解（JetBrains、JSR-305、JSpecify、Checker Framework、Android、Jakarta、Lombok …）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub enum NullAnnotation {
     #[default]
     Unknown,
@@ -610,6 +622,7 @@ impl NullAnnotation {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct MethodData {
     /// 构造器的名字是所在类的简单名
     pub name: Name,
@@ -632,6 +645,7 @@ impl MethodData {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct ClassData {
     pub name: Name,
     pub binary_name: SmolStr,
@@ -659,6 +673,7 @@ pub struct ClassData {
 
 /// `@Delegate(types = .., excludes = ..)` 里写的类。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct DelegateFilter {
     pub field: Name,
     pub types: Vec<TypeRef>,
@@ -740,6 +755,7 @@ impl ClassData {
 
 /// 注解的适用位置（`java.lang.annotation.ElementType` 的位集合）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct AnnotationTargets(pub u16);
 
 impl AnnotationTargets {
@@ -835,6 +851,7 @@ impl AnnotationTargets {
 
 /// 一条 import 声明。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct Import {
     pub segments: Vec<Name>,
     pub is_static: bool,
@@ -844,6 +861,7 @@ pub struct Import {
 /// 一个源码文件的签名级摘要。**不包含**方法体和任何位置信息，
 /// 所以在方法体里编辑不会改变它，依赖它的全局查询也就不会失效。
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct ItemTree {
     /// 包名（斜杠形式），默认包为空串
     pub package: SmolStr,
@@ -860,6 +878,7 @@ pub struct ItemTree {
 
 /// 源码里的模块声明。包名是斜杠形式，模块名是点分形式。
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct ModuleDeclData {
     pub name: SmolStr,
     /// `(模块, 是否 transitive)`
@@ -871,6 +890,7 @@ pub struct ModuleDeclData {
 
 /// 声明在方法体（或字段初始化式、初始化块）里的类型，以及匿名类。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "disk-cache", derive(serde::Serialize, serde::Deserialize))]
 pub struct LocalClass {
     /// 匿名类为空串
     pub name: Name,

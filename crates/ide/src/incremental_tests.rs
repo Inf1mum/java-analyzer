@@ -144,6 +144,115 @@ fn window_scopes_are_reused_and_do_not_invalidate() {
     assert_eq!(host.window_scope(4), third);
 }
 
+/// 重新打开工程：上次会话写下的声明缓存直接恢复，不再解析；改过声明的文件只解析它自己。
+/// 恢复出来的条目树和现算的相等。fixture 的 minicore 文件不在源码根下，始终现算，
+/// 所以各次预热的解析次数只差源码根下的那两个文件。
+#[test]
+fn reopening_a_project_restores_declarations_from_disk() {
+    let dir = std::env::temp_dir().join(format!("ja-decl-reopen-{}", std::process::id()));
+    hir::set_declarations_cache_enabled(true);
+
+    let project = || base_db::ProjectGraph {
+        modules: vec![base_db::ModuleData {
+            name: "fixture".to_owned(),
+            root: std::path::PathBuf::from("/"),
+            source_roots: vec![base_db::SourceRoot {
+                path: std::path::PathBuf::from("/p"),
+                kind: SourceRootKind::Main,
+            }],
+            compilations: Default::default(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            replaced_jars: Vec::new(),
+            repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
+            artifact: None,
+            transitive_dependencies: false,
+        }],
+        ..base_db::ProjectGraph::default()
+    };
+    let open = |text: &str| {
+        let fx = fixture(text);
+        let mut host = AnalysisHost::new();
+        host.db = fx.db;
+        base_db::workspace(&host.db)
+            .set_project(&mut host.db)
+            .to(Arc::new(project()));
+        host
+    };
+
+    let trees = |host: &AnalysisHost| {
+        host.analysis(WindowScope::All)
+            .with_db(|db| {
+                base_db::workspace(db)
+                    .files(db)
+                    .workspace_files()
+                    .into_iter()
+                    .map(|(_, file)| (*hir::item_tree(db, file)).clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let cold_open = |text: &str| {
+        let host = open(text);
+        let executed = prime(&host);
+        let total = trees(&host).len();
+        (host, executed, total)
+    };
+
+    let (first, _, total) = {
+        hir::set_declarations_cache_dir(Some(dir.clone()));
+        let (host, executed, total) = cold_open(MAIN);
+        assert_eq!(
+            executed.count("item_tree_and_map"),
+            total,
+            "第一次打开要解析每个文件 {executed:?}"
+        );
+        (host, executed, total)
+    };
+    let expected = trees(&first);
+
+    let (second, ..) = {
+        hir::set_declarations_cache_dir(Some(dir.clone()));
+        let (host, executed, total) = cold_open(MAIN);
+        assert_eq!(
+            executed.count("item_tree_and_map"),
+            total - 2,
+            "重新打开不再解析源码根下的文件 {executed:?}"
+        );
+        (host, executed, total)
+    };
+    assert_eq!(trees(&second), expected);
+
+    let changed = MAIN.replace("public class Main {", "public class Main {\n    int added;");
+    {
+        hir::set_declarations_cache_dir(Some(dir.clone()));
+        let (_, executed, total) = cold_open(&changed);
+        assert_eq!(
+            executed.count("item_tree_and_map"),
+            total - 1,
+            "只有改过声明的文件重新解析 {executed:?}"
+        );
+    }
+    let third = open(&changed);
+    assert_ne!(trees(&third), expected);
+
+    hir::set_declarations_cache_enabled(false);
+    {
+        hir::set_declarations_cache_dir(Some(dir.clone()));
+        let (_, executed, _) = cold_open(MAIN);
+        assert_eq!(executed.count("item_tree_and_map"), total, "关掉后照旧解析");
+    }
+
+    hir::set_declarations_cache_dir(None);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// 预热时对全部文件算条目树，不经过 `parse` 查询：语法树用完即丢，不会留到下一个 revision。
 /// 编辑时宿主已经解析过（[`hir::edit_text`]）：方法体内的编辑不重建条目树，声明变了才重建，都不再解析。
 #[test]

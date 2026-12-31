@@ -16,11 +16,17 @@ mod lombok_constructors;
 mod lombok_expand;
 mod lower;
 mod modules;
+#[cfg(feature = "disk-cache")]
+mod persist;
 mod platform;
 mod resolver;
 mod signatures;
 mod visibility;
 
+#[cfg(feature = "disk-cache")]
+pub use crate::persist::{
+    save_declarations_cache, set_declarations_cache_dir, set_declarations_cache_enabled,
+};
 pub use crate::{
     binary::lower_class_file,
     binary_nullness::{

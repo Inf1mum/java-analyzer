@@ -58,3 +58,19 @@ pub use crate::{
     definition::{DeclSource, Definition, LocalDef},
     semantics::Semantics,
 };
+
+#[cfg(feature = "disk-cache")]
+#[doc(hidden)]
+pub use hir_def::set_declarations_cache_dir;
+#[cfg(feature = "disk-cache")]
+pub use hir_def::{save_declarations_cache, set_declarations_cache_enabled};
+
+#[cfg(not(feature = "disk-cache"))]
+pub fn save_declarations_cache(db: &dyn base_db::Db) {
+    let _ = db;
+}
+
+#[cfg(not(feature = "disk-cache"))]
+pub fn set_declarations_cache_enabled(enabled: bool) {
+    let _ = enabled;
+}
