@@ -6079,6 +6079,7 @@ fn resolve_once(
                 spring_active_profiles: None,
                 artifact: None,
                 transitive_dependencies: false,
+                source_sets: Vec::new(),
             });
             continue;
         };
@@ -6336,6 +6337,7 @@ fn resolve_once(
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
             transitive_dependencies: true,
+            source_sets: Vec::new(),
         });
     }
 
