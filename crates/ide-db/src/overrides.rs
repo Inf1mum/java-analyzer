@@ -50,6 +50,17 @@ pub struct OverrideSource<'a> {
 
 /// `method` 覆写（或者以静态方法隐藏）的祖先方法，按父类型的广度优先顺序。
 pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
+    let platform = hir::Platform::of_class(db, method.class);
+    overridden_methods_from(db, platform, method)
+}
+
+/// [`overridden_methods`], with the supertypes that code on `platform` compiles against.
+pub fn overridden_methods_from(
+    db: &dyn Db,
+    platform: hir::Platform,
+    method: MethodId,
+) -> Overridden {
+    let platform = platform.or_of_class(db, method.class);
     let Some(decl) = hir::method_data(db, method) else {
         return Overridden {
             methods: Vec::new(),
@@ -64,12 +75,13 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
             uncertain: false,
         };
     }
-    let sig = method_sig(db, method);
+    let sig = hir::method_sig_from(db, platform, method);
     let root = hir::this_ty(db, method.class);
     let is_anonymous = class_header(db, method.class)
         .is_some_and(|data| data.flags.contains(Modifiers::ANONYMOUS));
-    overridden_methods_of(
+    overridden_methods_of_from(
         db,
+        platform,
         &OverrideSource {
             root: &root,
             class: method.class,
@@ -85,7 +97,16 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
 
 /// 按 [`OverrideSource`] 描述的方法声明找它覆写的祖先方法。
 pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridden {
-    let platform = hir::Platform::of_class(db, src.class);
+    overridden_methods_of_from(db, hir::Platform::of_class(db, src.class), src)
+}
+
+/// [`overridden_methods_of`], with the supertypes that code on `platform` compiles against.
+pub fn overridden_methods_of_from(
+    db: &dyn Db,
+    platform: hir::Platform,
+    src: &OverrideSource<'_>,
+) -> Overridden {
+    let platform = platform.or_of_class(db, src.class);
     let mut res = Overridden {
         methods: Vec::new(),
         undecided: false,
@@ -102,7 +123,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
         .method
         .and_then(|method| hir::method_flags(db, method))
         .is_some_and(|flags| flags.visibility() == Visibility::Private);
-    let raw = raw_inherited_from_ty(db, src.root);
+    let raw = raw_inherited_from_ty_from(db, platform, src.root);
 
     for super_ty in member_super_tys(db, platform, src.root) {
         let Ty::Class(owner, args) = &super_ty else {
@@ -171,7 +192,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                     }
                 }
             }
-            let super_sig = method_sig(db, candidate_id);
+            let super_sig = hir::method_sig_from(db, platform, candidate_id);
             let super_params: Vec<Ty> = super_sig
                 .params
                 .iter()
@@ -278,14 +299,24 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
 /// 原始类型的成员签名和它的父类型都要擦除（JLS §4.8），不能把类型参数换成 `Object` 了事：
 /// `implements Foo` 时 `Supplier<Optional<T>> get()` 的签名是 `Supplier get()`。
 pub fn raw_inherited_classes(db: &dyn Db, class: ClassId) -> rustc_hash::FxHashSet<ClassId> {
+    let platform = hir::Platform::of_class(db, class);
     let mut raw = rustc_hash::FxHashSet::default();
-    raw_supertypes_of_chain(db, class, &mut raw);
+    raw_supertypes_of_chain(db, platform, class, &mut raw);
     raw
 }
 
 /// 从一个（可能带类型实参的）类型出发的原始继承：根类型自己是原始类型时它也算，
 /// 之后和 [`raw_inherited_classes`] 一样看继承链上的声明。
 pub fn raw_inherited_from_ty(db: &dyn Db, root: &Ty) -> rustc_hash::FxHashSet<ClassId> {
+    raw_inherited_from_ty_from(db, hir::Platform::of_workspace(db), root)
+}
+
+/// [`raw_inherited_from_ty`] as the code of `platform` compiles against them.
+pub fn raw_inherited_from_ty_from(
+    db: &dyn Db,
+    platform: hir::Platform,
+    root: &Ty,
+) -> rustc_hash::FxHashSet<ClassId> {
     let mut raw = rustc_hash::FxHashSet::default();
     let Ty::Class(class, args) = root else {
         return raw;
@@ -294,18 +325,25 @@ pub fn raw_inherited_from_ty(db: &dyn Db, root: &Ty) -> rustc_hash::FxHashSet<Cl
         && class_header(db, *class).is_some_and(|data| !data.type_params.is_empty())
         && raw.insert(*class)
     {
-        raw.extend(hir::all_supers(db, *class).iter().copied());
+        raw.extend(hir::all_supers_from(db, platform, *class).iter().copied());
     }
-    raw_supertypes_of_chain(db, *class, &mut raw);
+    raw_supertypes_of_chain(db, platform, *class, &mut raw);
     raw
 }
 
-fn raw_supertypes_of_chain(db: &dyn Db, class: ClassId, raw: &mut rustc_hash::FxHashSet<ClassId>) {
-    for current in std::iter::once(class).chain(hir::all_supers(db, class).iter().copied()) {
-        for sup in hir::class_supertypes(db, current).iter() {
+fn raw_supertypes_of_chain(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    raw: &mut rustc_hash::FxHashSet<ClassId>,
+) {
+    for current in
+        std::iter::once(class).chain(hir::all_supers_from(db, platform, class).iter().copied())
+    {
+        for sup in hir::class_supertypes_from(db, platform, current).iter() {
             if let Ty::Class(id, _) = sup {
                 if is_raw(db, sup) && raw.insert(*id) {
-                    raw.extend(hir::all_supers(db, *id).iter().copied());
+                    raw.extend(hir::all_supers_from(db, platform, *id).iter().copied());
                 }
             }
         }
@@ -324,7 +362,7 @@ pub fn same_type_param_bounds(
     let object = Ty::object(db, platform);
     let bounds = |method, idx, subst: &Subst| -> Vec<Ty> {
         let owner = GenericOwner::Method(method);
-        hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
+        hir::type_param_bounds_from(db, platform, hir::TypeParamId { owner, idx })
             .iter()
             .map(|bound| bound.subst(subst))
             // 没写上界的类型参数在 class 文件里记着 `Object`
@@ -380,7 +418,9 @@ pub fn same_ty(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
         }
         (Ty::Class(ac, aa), Ty::Class(bc, ba)) => {
             ac.binary_name(db) == bc.binary_name(db)
-                && hir::same_args(db, *ac, aa, ba, &|a, b| same_ty(db, platform, a, b))
+                && hir::same_args(db, platform, *ac, aa, ba, &|a, b| {
+                    same_ty(db, platform, a, b)
+                })
         }
         (Ty::Array(a), Ty::Array(b))
         | (Ty::Wildcard(Wildcard::Extends(a)), Ty::Wildcard(Wildcard::Extends(b)))
