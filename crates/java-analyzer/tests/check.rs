@@ -156,7 +156,11 @@ const MIXED: &[(&str, &str)] = &[
 fn errors_and_warnings_are_printed_in_order() {
     let dir = Dir::new(MIXED);
     let (code, out, err) = dir.check(&["."]);
-    assert_eq!((code, err.as_str()), (1, ""), "{out}");
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "checked 4 files: 6 errors, 2 warnings\n"),
+        "{out}"
+    );
     let places: Vec<&str> = out
         .lines()
         .map(|line| line.split_once("] ").unwrap().0)
@@ -182,12 +186,22 @@ fn only_errors_fail_the_check() {
     let warning = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
     let dir = Dir::new(&[("src/main/java/A.java", warning)]);
     let (code, out, err) = dir.check(&["."]);
-    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        (code, err.as_str()),
+        (0, "checked 1 files: 0 errors, 2 warnings\n")
+    );
     assert!(out.starts_with("src/main/java/A.java:3:"), "{out}");
     assert!(out.contains(": warning["), "{out}");
 
     write(&dir.path("src/main/java/A.java"), "class A {\n}\n");
-    assert_eq!(dir.check(&["."]), (0, String::new(), String::new()));
+    assert_eq!(
+        dir.check(&["."]),
+        (
+            0,
+            String::new(),
+            "checked 1 files: 0 errors, 0 warnings\n".to_owned()
+        )
+    );
 }
 
 #[test]
@@ -231,7 +245,11 @@ fn projects_can_share_sources() {
         ("b/java-analyzer.toml", config),
         ("common/A.java", "class A {\n}\n"),
     ]);
-    let clean = (0, String::new(), String::new());
+    let clean = (
+        0,
+        String::new(),
+        "checked 1 files: 0 errors, 0 warnings\n".to_owned(),
+    );
     assert_eq!(dir.check(&["a", "b"]), clean);
 
     // Only one of them can be checked: it reports the shared files
@@ -346,6 +364,7 @@ fn modules_with_missing_dependencies_are_not_checked() {
         assert_eq!((code, out.as_str()), (2, ""), "{name}: {err}");
         assert!(err.contains("module app ("), "{name}: {err}");
         assert!(err.contains(missing), "{name}: {err}");
+        assert!(!err.contains("checked "), "{name}: {err}");
     }
 }
 
@@ -372,7 +391,11 @@ fn missing_executables_do_not_matter() {
         let tool = dependency("tool", &format!("{V1}<type>{kind}</type>"));
         let dir = Dir::maven(&[(APP, BROKEN), ("pom.xml", &pom("app", &tool))]);
         let (code, _, err) = dir.check(&["."]);
-        assert_eq!((code, err.as_str()), (1, ""), "{kind}");
+        assert_eq!(
+            (code, err.as_str()),
+            (1, "checked 1 files: 1 errors, 0 warnings\n"),
+            "{kind}"
+        );
     }
 }
 
@@ -463,7 +486,10 @@ fn other_modules_are_still_reported() {
         ),
     );
     let (code, _, err) = dir.check(&["."]);
-    assert_eq!((code, err.as_str()), (1, ""));
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "checked 1 files: 1 errors, 0 warnings\n")
+    );
 }
 
 /// Writes `<name>/pom.xml` and a broken class for each module, and the configuration of each directory.
@@ -603,7 +629,11 @@ fn projects_are_checked_together() {
     assert_eq!(dir.check(&["app"]).0, 2);
     assert_eq!(
         dir.check(&["app", "lib"]),
-        (0, String::new(), String::new())
+        (
+            0,
+            String::new(),
+            "checked 2 files: 0 errors, 0 warnings\n".to_owned()
+        )
     );
 
     // What the other project lacks is missing here too
@@ -724,7 +754,10 @@ fn the_language_server_reports_the_same() {
     let _ = server.kill();
     let _ = server.wait();
     let (code, out, err) = dir.check(&["."]);
-    assert_eq!((code, err.as_str()), (1, ""));
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "checked 4 files: 6 errors, 2 warnings\n")
+    );
     let mut printed: Vec<&str> = out.lines().collect();
     printed.sort();
     lines.sort();
@@ -778,12 +811,13 @@ fn only_the_given_paths_are_checked() {
         let (code, files, err) = places(args);
         assert_eq!(code, 1, "{args:?}: {err}");
         assert_eq!(files, expected, "{args:?}");
-        // The project that was found is named once
+        // The project that was found is named once, and the summary is the only other line
         let notes = err
             .lines()
             .filter(|line| line.contains(" belongs to the project "));
         assert_eq!(notes.count(), usize::from(args != ["."]), "{args:?}: {err}");
-        assert_eq!(err.lines().count(), usize::from(args != ["."]), "{err}");
+        let reasons = err.lines().filter(|line| !line.starts_with("checked "));
+        assert_eq!(reasons.count(), usize::from(args != ["."]), "{err}");
     }
 
     let template = "app/src/test/resources/Template.java";
@@ -854,7 +888,7 @@ fn flat_modules_are_checked_alone() {
             write(&dir.path("pom.xml"), pom("all", all));
             let (code, out, err) = dir.check(&["parent"]);
             assert_eq!((code, out.lines().count()), (1, 2), "{err}");
-            assert_eq!(err, "");
+            assert_eq!(err, "checked 2 files: 2 errors, 0 warnings\n");
             fs::remove_file(dir.path("pom.xml")).unwrap();
         }
         // The one that is used does not have to be given when a POM lists it
@@ -1190,7 +1224,10 @@ fn builds_outside_the_current_directory_are_not_imported() {
         (APP, BROKEN),
     ]);
     let (code, _, err) = dir.check(&["."]);
-    assert_eq!((code, err.as_str()), (1, ""));
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "checked 1 files: 1 errors, 0 warnings\n")
+    );
     write(&dir.0.join(".git/HEAD"), "");
     assert!(dir.check(&["."]).2.contains("/parent"));
 }
@@ -1308,7 +1345,10 @@ fn flat_modules_with_modules() {
     }
     let (_, out, err) = files(&dir, &[&api]);
     assert_eq!(out, [api]);
-    assert!(err.trim_end().ends_with("/parent"), "{err}");
+    assert!(
+        err.lines().any(|line| line.trim_end().ends_with("/parent")),
+        "{err}"
+    );
 }
 
 /// A POM that lists only some modules of a project beside it is not the project of the others.
@@ -1496,4 +1536,97 @@ fn the_project_is_searched_up_to_the_repository() {
     let (code, out, _) = dir.check(&["nested"]);
     assert_eq!(code, 1);
     assert!(out.starts_with("nested/B.java:2:"), "{out}");
+}
+
+/// The summary counts the files of the given paths, and the files of the modules that were not
+/// checked are the denominator.
+#[test]
+fn the_summary_counts_the_files_and_the_left_out_modules() {
+    let app = "[[module]]\nname = \"app\"\nsources = [\"src/main/java\"]\ndependencies = []\n";
+    let lib = "[[module]]\nname = \"lib\"\nsources = [\"lib\"]\nclasspath = [\"none.jar\"]\n";
+    let dir = Dir::new(&[
+        ("java-analyzer.toml", &format!("{app}\n{lib}")),
+        ("src/main/java/app/Broken.java", BROKEN),
+        (
+            "src/main/java/app/Warn.java",
+            "class Warn {\n    void run(int x) {\n        x = x;\n    }\n}\n",
+        ),
+        ("lib/Lib.java", "package lib;\n\nclass Lib {\n}\n"),
+        ("none.jar", "PK"),
+    ]);
+    let (code, out, err) = dir.check(&["."]);
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert!(err.contains("module lib ("), "{err}");
+    assert!(
+        err.ends_with("checked 2 of 3 files: 1 errors, 2 warnings\n"),
+        "{err}"
+    );
+
+    // A path inside the project counts only its own files
+    let (code, out, err) = dir.check(&["src"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert!(
+        err.ends_with("checked 2 files: 1 errors, 2 warnings\n"),
+        "{err}"
+    );
+}
+
+/// An import that takes a while prints a notice on stderr once: a fake `mvn` that is slower than
+/// the two seconds the notice waits for.
+#[cfg(unix)]
+#[test]
+fn a_long_import_prints_a_notice_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::maven(&[
+        (APP, BROKEN),
+        ("pom.xml", &pom("app", &dependency("lib", V1))),
+    ]);
+    let bin = dir.0.join("bin");
+    write(&bin.join("mvn"), "#!/bin/sh\nsleep 3\nexit 1\n");
+    std::fs::set_permissions(bin.join("mvn"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = dir.command();
+    // The real PATH comes after `bin`: the fake `mvn` is found first, `sleep` still is
+    let real = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::split_paths(&real);
+    let path = std::iter::once(bin).chain(path).collect::<Vec<_>>();
+    command.env("PATH", std::env::join_paths(path).unwrap());
+    let output = command.arg("check").arg(".").output().unwrap();
+    let err = String::from_utf8(output.stderr).unwrap().replace('\\', "/");
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    assert_eq!(
+        err.lines()
+            .filter(|line| line.contains("importing the project"))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("module app ("), "{err}");
+    assert!(!err.contains("checked "), "{err}");
+}
+
+/// Without locale variables the output is English; a `zh` locale turns it Chinese.
+#[test]
+fn without_locale_variables_the_output_is_english() {
+    let dir = Dir::new(&[]);
+    let stderr = |lang: Option<&str>| {
+        let mut command = dir.command();
+        for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            command.env_remove(name);
+        }
+        if let Some(lang) = lang {
+            command.env("LANG", lang);
+        }
+        let output = command.arg("check").output().unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let none = stderr(None);
+    assert!(none.contains("check needs at least one project"), "{none}");
+    let english = stderr(Some("en_US.UTF-8"));
+    assert!(
+        english.contains("check needs at least one project"),
+        "{english}"
+    );
+    assert!(stderr(Some("zh_CN.UTF-8")).contains("至少一个工程"));
 }
