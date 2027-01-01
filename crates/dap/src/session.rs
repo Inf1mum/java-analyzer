@@ -1733,7 +1733,11 @@ impl Session {
                     entry["forceReturnType"] = json!(signature_to_type_name(result));
                 }
             }
-            if let Some(source) = self.source_of_class(&vm, location.class) {
+            if location.method == 0 {
+                entry["name"] = json!(tr!("{class_name} <旧方法>", "{class_name} <obsolete>"));
+                entry["column"] = json!(0);
+                entry["presentationHint"] = json!("subtle");
+            } else if let Some(source) = self.source_of_class(&vm, location.class) {
                 entry["source"] = source;
             } else if let Some((source, decompiled)) = self.decompiled_source(&class_name) {
                 let line = decompiled.line_of(
