@@ -2569,6 +2569,83 @@ fn record_explicit_accessor_protects_dispatch() {
 }
 
 #[test]
+fn annotation_value_references_include_only_its_unnamed_arguments() {
+    let fx = fixture(
+        r#"@interface A { String[] value() default {}; int n() default 0; }
+@interface B { String value(); }
+@A("first")
+@A({"x", "y"})
+@A(value = "named", n = 1)
+@A(n = 2)
+@A @A() @B("other")
+class Use { String[] get(A a) { return a.value(); } }"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "value() default", false),
+        [
+            r#"@A("first")"#,
+            r#"@A({"x", "y"})"#,
+            r#"@A(value = "named", n = 1)"#,
+            "class Use { String[] get(A a) { return a.value(); } }",
+        ]
+    );
+}
+
+#[test]
+fn rename_annotation_value_preserves_each_argument() {
+    let fx = fixture(
+        r#"//- /p/A.java
+package p;
+public @interface A { String[] val$0ue() default {}; int n() default 0; }
+//- /q/Use.java
+package q;
+@interface A { String value(); }
+@interface Wrapper { p.A value(); }
+@Wrapper(@p.A(/*keep*/ "inner")) @A("other")
+@p.A({"x", "y"}) @p.A({}) @p.A(value = "named", n = 1)
+@p.A(n = 2) @p.A @p.A()
+class Use { String[] get(p.A a) { return a.value(); } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "tags").unwrap();
+    let files = apply_change(&fx, &change);
+    assert!(files[0].1.contains("String[] tags()"));
+    assert_eq!(
+        files[1].1.trim(),
+        r#"package q;
+@interface A { String value(); }
+@interface Wrapper { p.A value(); }
+@Wrapper(@p.A(/*keep*/ tags = "inner")) @A("other")
+@p.A(tags = {"x", "y"}) @p.A(tags = {}) @p.A(tags = "named", n = 1)
+@p.A(n = 2) @p.A @p.A()
+class Use { String[] get(p.A a) { return a.tags(); } }"#
+    );
+}
+
+#[test]
+fn rename_annotation_value_to_and_from_named_arguments() {
+    let fx = fixture(
+        "@interface A { int name(); int n() default 0; } @A(name=1) @A(name=2,n=3) class C {}",
+    );
+    let change = crate::rename::rename(
+        &fx.db,
+        crate::WindowScope::All,
+        position_at(&fx, "name()"),
+        "value",
+    )
+    .unwrap();
+    assert!(apply_change(&fx, &change)[0]
+        .1
+        .contains("@A(value=1) @A(value=2,n=3)"));
+    let fx =
+        fixture("@interface A { int value(); } @interface B { A val$0ue(); } @B(@A(1)) class C {}");
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "item").unwrap();
+    assert!(apply_change(&fx, &change)[0].1.contains("@B(item = @A(1))"));
+}
+
+#[test]
 fn rename_method_updates_overrides_and_callers() {
     let fx = fixture(
         r#"
@@ -3392,6 +3469,86 @@ fn java_identifiers_use_java_categories_for_rename_targets() {
 }
 
 #[test]
+fn rename_class_rejects_capture_by_and_of_imported_types() {
+    for usage in [
+        "package p; import q.Target; class Use { Old x; }",
+        "package p; import q.Target; class Use { int x = Old.id(); }",
+        "package p; import q.*; class Use { Target x; }",
+        "package p; import q.*; class Use { Object x = new Target(); }",
+        "package r; import p.Old; import q.Target; class Use {}",
+        "package r; import p.Old; import q.*; class Use { Target x; }",
+        "package r; import p.*; import q.*; class Use { Target x; }",
+        "package r; import p.*; import q.*; class Use { Old x; }",
+        "package q; import p.Old; class Use { Target x; }",
+        "package r; import p.*; import q.*; import s.*; class Use { Old x; }",
+        "package r; import p.Old; class Use { static class Target {} Old x; }",
+        "package r; import p.Old; class Use extends Base { Old x; }",
+        "package r; import p.Old; class Use<Target> { Old x; }",
+        "package r; import p.Old; class Use { void f() { class Target {} Old x; } }",
+    ] {
+        let fx = fixture(&format!(
+            "//- /p/Old.java\npackage p; public class O$0ld {{ public static int id() {{ return 1; }} }}\n\
+             //- /q/Target.java\npackage q; public class Target {{}}\n\
+             //- /s/Target.java\npackage s; public class Target {{}}\n\
+             //- /r/Base.java\npackage r; class Base {{ static class Target {{}} }}\n\
+             //- /Use.java\n{usage}\n"
+        ));
+        assert!(
+            crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Target")
+                .is_err(),
+            "{usage}"
+        );
+    }
+    let fx = fixture("class O$0ld { static class Target {} }");
+    assert!(
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Target").is_err()
+    );
+    let fx = fixture("class O$0ld {} class Use { String text; }");
+    assert!(
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "String").is_err()
+    );
+}
+
+#[test]
+fn rename_class_keeps_unaffected_type_names() {
+    let fx = fixture(
+        r#"
+//- /p/Old.java
+package p;
+public class O$0ld {}
+//- /p/Use.java
+package p;
+import q.Target;
+class Use { p.Old x; Target y; }
+//- /p/Other.java
+package p;
+import q.*;
+class Other<Target> { p.Old x; Target y; q.Target z; }
+//- /q/Target.java
+package q;
+public class Target {}
+//- /r/Unrelated.java
+package r;
+import q.*;
+class Unrelated { Target x; }
+//- /r/Hidden.java
+package r;
+import p.Old;
+class Hidden { Old x; class In { class Target {} Target y; } void f() { Old z; class Target {} } }
+"#,
+    );
+    let change =
+        crate::rename::rename(&fx.db, crate::WindowScope::All, position(&fx), "Target").unwrap();
+    let files = apply_change(&fx, &change);
+    assert!(files
+        .iter()
+        .any(|(_, text)| text.contains("p.Target x; Target y;")));
+    assert!(files
+        .iter()
+        .any(|(_, text)| text.contains("p.Target x; Target y; q.Target z;")));
+}
+
+#[test]
 fn rename_class_renames_constructor_and_file() {
     let fx = fixture(
         r#"
@@ -3990,6 +4147,56 @@ public class Probe {}
         candidates(dollar, "    void f() { Pro$0be.m(); }"),
         ["a.B.Probe"]
     );
+}
+
+#[test]
+fn assist_create_method_declares_type_parameters() {
+    for (source, expected) in [
+        // 所在方法、构造器的，连同上界里用到的
+        (
+            "class Main { static <A, T extends A, U> T f(T x) { return co$0py(x); } }",
+            "private static <A, T extends A> T copy(T x) {",
+        ),
+        (
+            "import java.util.List;\nclass Main { <T> Main(List<T> x) { Runnable r = () -> { co$0py(x); }; } }",
+            "private <T> void copy(List<T> x) {",
+        ),
+        // 匿名类写成它的父类
+        (
+            "import java.util.ArrayList;\nclass Main { <T> void f() { co$0py(new ArrayList<T>() {}); } }",
+            "private <T> void copy(ArrayList<T> arrayList) {",
+        ),
+        // 类自己的
+        (
+            "class Main<T> { T f(T x) { return co$0py(x); } }",
+            "private T copy(T x) {",
+        ),
+        (
+            "class Main<T extends Number> { T v; <T extends CharSequence> void f(T x) { co$0py(v); } }",
+            "private void copy(T v) {",
+        ),
+        (
+            "class Main<T extends Number> { T v; <T extends CharSequence> void f(T x) { v = co$0py(); } }",
+            "private T copy() {",
+        ),
+        // 名字也是类名：声明了会让签名里的类变成类型参数
+        (
+            "class Main { Number n; <Number extends Integer> void f(Number x) { co$0py(x, n); } }",
+            "private void copy(Number x, Number n) {",
+        ),
+        (
+            "import java.util.List;\nclass Main { static class T {} static class A extends T {} <T extends A> void f(T x, List<Main.T> v) { co$0py(x, v); } }",
+            "private void copy(T x, List<Main.T> v) {",
+        ),
+        // 上界是局部类，在外面的类里写不出来
+        (
+            "class Main { static class T {} void f() { class L extends T { <T extends L> void g(T x) { co$0py(x); } } } }",
+            "private void copy(T x) {",
+        ),
+    ] {
+        let text = assist(&fixture(source), "create_method").unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 #[test]

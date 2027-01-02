@@ -188,6 +188,18 @@ pub struct ReplacedJar {
     pub window: Option<Arc<[ModuleId]>>,
 }
 
+/// `[rules]` as it is written. What it means is known to `ide_diagnostics::rule_problems` and
+/// `ide_diagnostics::apply_rules`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Rules {
+    /// The `java-analyzer.toml` of the imported project, which does not have to exist
+    pub config: PathBuf,
+    /// Diagnostic code → severity
+    pub levels: std::collections::BTreeMap<String, String>,
+    /// `rules` is there but no table
+    pub malformed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModuleData {
     pub name: String,
@@ -293,9 +305,18 @@ pub struct ProjectGraph {
     pub modules: Vec<ModuleData>,
     pub libraries: Vec<LibraryData>,
     pub jdk: Option<JdkInfo>,
+    /// Module and source directories, as written and as on disk → the rules of the projects that import them.
+    /// Empty when no project has any
+    pub rules: BTreeMap<PathBuf, Vec<Arc<Rules>>>,
 }
 
 impl ProjectGraph {
+    /// What the files in `dir` follow: a directory that was made after the import follows the one around it.
+    pub fn rules_of(&self, dir: &Path) -> &[Arc<Rules>] {
+        let rules = dir.ancestors().find_map(|dir| self.rules.get(dir));
+        rules.map_or(&[], Vec::as_slice)
+    }
+
     pub fn module(&self, id: ModuleId) -> &ModuleData {
         &self.modules[id.0 as usize]
     }

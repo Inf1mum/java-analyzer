@@ -39,8 +39,8 @@ use crate::{
     hierarchy_is_resolved, permitted_args, view::View, Diagnostic, DiagnosticCode, Severity,
 };
 use ide_db::overrides::{
-    erase_if, is_raw, overridden_methods_of_from, raw_inherited_from_ty_from, same_ty,
-    visibility_rank, OverrideSource,
+    erase_if, is_raw, overridden_methods_of_from, overridden_methods_with_certainty,
+    raw_inherited_from_ty_from, same_ty, visibility_rank, OverrideSource,
 };
 
 fn error(range: TextRange, code: DiagnosticCode, message: String) -> Diagnostic {
@@ -2367,7 +2367,7 @@ pub(crate) fn is_not_a_statement(stmt: &ast::ExprStmt) -> bool {
 
 /// switch 表达式的箭头分支（如 `int y = switch (v) { default -> 1; };` 里的 `1;`）看起来是
 /// 表达式语句，其实是 yield 的值：跳过。冒号形式的分支和箭头分支里的块是真正的语句，不跳过。
-fn is_switch_expr_value_arm(stmt: &SyntaxNode) -> bool {
+pub(crate) fn is_switch_expr_value_arm(stmt: &SyntaxNode) -> bool {
     let Some(case) = stmt.parent().and_then(ast::SwitchCase::cast) else {
         return false;
     };
@@ -3073,17 +3073,19 @@ fn abstract_enum_constants(
     }
 }
 
-/// 类声明层面的检查：名字是 `name`，类上的诊断报在 `range` 上。除了 [`inherited_method_checks`]，
-/// 具体类没有实现某个抽象方法时也报（返回类型不兼容的同签名方法不算实现）。
+/// 类声明层面的检查：`decl` 是声明类的节点（见 [`own_method_decls`]），名字是 `name`，类上的诊断报在
+/// `range` 上。除了 [`inherited_method_checks`]，具体类没有实现某个抽象方法时也报（返回类型不兼容的
+/// 同签名方法不算实现）。
 fn missing_implementation(
-    db: &dyn Db,
-    platform: hir::Platform,
+    view: &View<'_>,
     class: ClassId,
+    decl: &SyntaxNode,
     name: &str,
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some(methods) = inherited_method_checks(db, platform, class, range, out) else {
+    let (db, platform) = (view.db, view.platform);
+    let Some(methods) = inherited_method_checks(view, class, decl, range, out) else {
         return;
     };
     if class_data(db, class).is_none_or(|data| data.flags.is_abstract()) {
@@ -3117,18 +3119,19 @@ fn missing_implementation(
 ///
 /// 返回类、枚举、记录的继承方法；接口和判断不了的类返回 `None`。
 fn inherited_method_checks(
-    db: &dyn Db,
-    platform: hir::Platform,
+    view: &View<'_>,
     class: ClassId,
+    decl: &SyntaxNode,
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) -> Option<Vec<InheritedMethod>> {
+    let (db, platform) = (view.db, view.platform);
     let data = class_data(db, class)?;
     if uses_lombok(db, class) || !hierarchy_is_resolved(db, class) {
         return None;
     }
     let methods = inherited_methods(db, platform, class)?;
-    method_clashes(db, platform, class, &methods, range, out);
+    method_clashes(view, class, decl, &methods, range, out);
     default_method_conflicts(db, platform, class, &methods, range, out);
     if !matches!(
         data.kind,
@@ -3140,6 +3143,15 @@ fn inherited_method_checks(
         out.push(error(range, DiagnosticCode::InvalidOverride, message));
     }
     Some(methods)
+}
+
+/// 类的声明、匿名类的 `new` 表达式或枚举常量（紧凑源文件是整个文件）里直接声明的方法。
+fn own_method_decls(decl: &SyntaxNode) -> impl Iterator<Item = ast::MethodDecl> {
+    decl.children()
+        .find(|n| n.kind() == SyntaxKind::CLASS_BODY)
+        .unwrap_or_else(|| decl.clone())
+        .children()
+        .filter_map(ast::MethodDecl::cast)
 }
 
 /// 类自己和父类型里声明的一个方法，父类型的类型实参已经代换进去。
@@ -3447,7 +3459,7 @@ fn certainly_not_overriding(
     method: MethodId,
     other: MethodId,
 ) -> bool {
-    let relation = ide_db::overrides::overridden_methods_from(db, platform, method);
+    let relation = overridden_methods_with_certainty(db, platform, method);
     !relation.methods.iter().any(|o| o.method == other)
         && !relation.undecided
         && !relation.uncertain
@@ -3469,16 +3481,18 @@ fn params_text(db: &dyn Db, params: &[Ty]) -> String {
 /// （[`certainly_not_overriding`]）时也不报。泛型方法按擦除比较：`<T> void f(List<T>)` 和
 /// `void f(List<String>)` 擦除后相同，又互不覆写，就是 name clash。
 fn method_clashes(
-    db: &dyn Db,
-    platform: hir::Platform,
+    view: &View<'_>,
     class: ClassId,
+    decl: &SyntaxNode,
     methods: &[InheritedMethod],
     fallback: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
+    let (db, platform) = (view.db, view.platform);
     // 同一个方法可能经由多条继承路径出现
     let mut seen = rustc_hash::FxHashSet::default();
     let methods: Vec<&InheritedMethod> = methods.iter().filter(|m| seen.insert(m.id)).collect();
+    let mut names = None;
     let mut reported = rustc_hash::FxHashSet::default();
     for i in 0..methods.len() {
         for j in i + 1..methods.len() {
@@ -3530,9 +3544,18 @@ fn method_clashes(
             if !reported.insert(target.id) {
                 continue;
             }
-            let range = Definition::Method(target.id)
-                .source(db)
-                .map(|s| s.focus_range)
+            // 体单独检查时范围相对于体，所以在正在检查的语法树里找
+            let range = names
+                .get_or_insert_with(|| {
+                    own_method_decls(decl)
+                        .filter_map(|m| {
+                            let id = member_method_id(&view.sema, view.file, m.syntax())?;
+                            Some((id, m.name()?.syntax().text_range()))
+                        })
+                        .collect::<rustc_hash::FxHashMap<_, _>>()
+                })
+                .get(&target.id)
+                .copied()
                 .unwrap_or(fallback);
             out.push(error(
                 range,
@@ -3579,8 +3602,8 @@ fn overridden_clashes(
             .any(|o| same_declared_erasure(db, platform, o.method, other.id))
 }
 
-/// `concrete` 只是代换之后再擦除才和 `abstract_method` 相同，并没有实现它：
-/// `put(List<Integer>)` 对 `I<List<String>>` 的 `put(T)`。[`method_clashes`] 不报这样的一对。
+/// `concrete` 只是擦除之后和 `abstract_method` 相同，并没有实现它：`put(List<Integer>)` 对
+/// `I<List<String>>` 的 `put(T)`，`<T> T get(Class<String>)` 对 `<T> T get(Class<T>)`。
 /// 除了 `class` 自己的方法，只看继承了抽象方法的非泛型父类里的。
 fn is_unrelated_overload(
     db: &dyn Db,
@@ -3593,7 +3616,7 @@ fn is_unrelated_overload(
     (owner == class
         || (class_header(db, owner).is_some_and(|data| data.type_params.is_empty())
             && hir::all_supers_from(db, platform, owner).contains(&abstract_method.owner)))
-        && !same_declared_erasure(db, platform, concrete.id, abstract_method.id)
+        && concrete.id != abstract_method.id
         && certainly_not_overriding(db, platform, concrete.id, abstract_method.id)
 }
 
@@ -3742,8 +3765,8 @@ fn overridden_by_inherited(
             && other.keys.len() == method.keys.len()
             && !other.flags.is_static()
             && is_inherited(db, class, other)
-            && overrides(db, platform, other.id, method.id)
             && inherited_implements(db, platform, other, method)
+            && overrides(db, platform, other.id, method.id)
     })
 }
 
@@ -4247,7 +4270,7 @@ fn inherited_implementation_problem(
 
 /// 覆写方法的返回类型和被覆写方法（代换之后）的返回类型是否兼容（JLS §8.4.8.3）。说不准时
 /// 返回 `true`。`exact` 表示两个方法的签名相同（不是靠擦除才覆写等价的）。
-fn return_type_compatible(
+pub fn return_type_compatible(
     db: &dyn Db,
     platform: hir::Platform,
     own: &Ty,
@@ -4323,7 +4346,7 @@ fn ty_hierarchy_is_resolved(db: &dyn Db, ty: &Ty) -> bool {
 /// 覆写方法声明的 `throws` 里确定不合法的第一个受检异常（JLS §8.4.8.3）：每个受检异常都必须
 /// 是某个被覆写方法声明的异常（代换之后）的子类型，非受检异常不受限制。含有解析不出来的类型、
 /// 类型变量，或者继承链不完整时返回 `None`（说不准，不报）。
-fn wider_checked_exception(
+pub fn wider_checked_exception(
     db: &dyn Db,
     platform: hir::Platform,
     own: &[Ty],
@@ -6624,7 +6647,6 @@ fn class_type_checks(
     lombok: bool,
     out: &mut Vec<Diagnostic>,
 ) {
-    let platform = sema.platform(file);
     let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
     type_access(db, sema, file, class_ty, &ty, out);
     let has_args = class_ty
@@ -6683,7 +6705,7 @@ fn class_type_checks(
     }
     if has_args {
         type_arg_shape(db, &ty, class_ty, out);
-        type_arg_bounds(db, platform, &ty, class_ty, out);
+        type_arg_bounds(sema, file, &ty, class_ty, out);
     } else if may_be_class_type_param {
         static_type_param(sema, file, &ty, class_ty, out);
     }
@@ -7219,16 +7241,36 @@ fn wildcard_args_disjoint(
     }
 }
 
+/// A type parameter of a class can be named at the type: the class is one of those around it.
+fn class_param_in_scope(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class_ty: &ast::ClassType,
+    param: hir::TypeParamId,
+) -> bool {
+    let hir::GenericOwner::Class(owner) = param.owner else {
+        return true;
+    };
+    let node = class_ty.syntax();
+    sema.local_classes_at(file, node).contains(&owner)
+        || std::iter::successors(sema.enclosing_class(file, node), |class| {
+            hir::outer_class(sema.db, *class)
+        })
+        .any(|class| class == owner)
+}
+
 /// `Box<String>`：写明的类型实参是否在类型参数的上界之内。
 ///
 /// 只跳过不确定的那一个实参：含有未知类型、继承链解析不全，或者要看通配符的捕获才能判断。
 fn type_arg_bounds(
-    db: &dyn Db,
-    platform: hir::Platform,
+    sema: &Semantics<'_>,
+    file: SourceFile,
     ty: &Ty,
     class_ty: &ast::ClassType,
     out: &mut Vec<Diagnostic>,
 ) {
+    let db = sema.db;
+    let platform = sema.platform(file);
     let Some(arg_nodes) = class_ty
         .type_arg_list()
         .map(|l| l.args().collect::<Vec<_>>())
@@ -7242,8 +7284,13 @@ fn type_arg_bounds(
         return;
     };
     let class = *class;
-    if args.len() != arg_nodes.len() {
-        return;
+    // The arguments of the enclosing classes follow: `Outer<String>.Inner<Integer>`
+    let inner = args.len() != arg_nodes.len();
+    if inner {
+        let own = class_header(db, class).map_or(0, |h| h.type_params.len());
+        if arg_nodes.len() != own || args.len() < own || has_outer_instance(class_ty) {
+            return;
+        }
     }
     let subst = hir::Subst::for_class(db, platform, class, args);
     for (idx, (arg, node)) in args.iter().zip(&arg_nodes).enumerate() {
@@ -7293,7 +7340,18 @@ fn type_arg_bounds(
             if wildcard && bound_uses_wildcard_capture(bound, &subst) {
                 continue;
             }
-            let bound = bound.subst(&subst);
+            let written = bound;
+            let bound = written.subst(&subst);
+            // `B<Number>.C<..>` in a subclass of `A<String>`: the `T` of `A` is not replaced, or
+            // comes back with the arguments
+            if inner
+                && (written.mentions_params_where(&|param| subst.get(param).is_none())
+                    || bound.mentions_params_where(&|param| {
+                        !class_param_in_scope(sema, file, class_ty, param)
+                    }))
+            {
+                continue;
+            }
             let checkable = if wildcard {
                 wildcard_bound_certain(db, &bound)
             } else if open(&bound) {
@@ -8817,7 +8875,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             continue;
         }
         if node.kind() == SyntaxKind::COMPILATION_UNIT {
-            compact_source_member_checks(db, sema, file, &node, out);
+            compact_source_member_checks(view, &node, out);
             continue;
         }
         if node.kind() == SyntaxKind::CLASS_BODY {
@@ -8885,9 +8943,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     if let Some(class) = anonymous {
                         let name = hir::this_ty(db, class).display(db);
                         missing_implementation(
-                            db,
-                            view.platform,
+                            view,
                             class,
+                            new_expr.syntax(),
                             &name,
                             ty.syntax().text_range(),
                             out,
@@ -8963,10 +9021,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     crate::generic_superinterfaces::diagnose(db, view.platform, class, range, out);
                     // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
                     if enum_has_constant_bodies(&node) {
-                        inherited_method_checks(db, view.platform, class, range, out);
+                        inherited_method_checks(view, class, &node, range, out);
                         abstract_enum_constants(db, view.platform, class, &node, &name, out);
                     } else {
-                        missing_implementation(db, view.platform, class, &name.text(), range, out);
+                        missing_implementation(view, class, &node, &name.text(), range, out);
                     }
                 }
                 continue;
@@ -9011,7 +9069,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             if let Some(name) = node.children().find_map(ast::Name::cast) {
                 if !enum_has_constant_bodies(&node) {
                     let range = name.syntax().text_range();
-                    missing_implementation(db, view.platform, class, &name.text(), range, out);
+                    missing_implementation(view, class, &node, &name.text(), range, out);
                 } else {
                     abstract_enum_constants(db, view.platform, class, &node, &name, out);
                 }
@@ -9021,7 +9079,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             let class = body.and_then(|body| sema.anonymous_class_of_body(file, &body));
             if let (Some(class), Some(name)) = (class, constant.name()) {
                 let range = name.syntax().text_range();
-                missing_implementation(db, view.platform, class, &name.text(), range, out);
+                missing_implementation(view, class, &node, &name.text(), range, out);
             }
         } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
             method_modifier_checks(&method, out);
@@ -9075,14 +9133,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 /// 紧凑源文件的隐式类：它是具体类（不是抽象类），所以顶层的抽象方法必须和普通类一样报
 /// 没有实现。隐式类没有名字节点，诊断报在第一个抽象顶层方法的名字上；没有时退回到第一个
 /// 顶层成员的名字（和 `compact_source_diagnostics` 的锚点一致）。
-fn compact_source_member_checks(
-    db: &dyn Db,
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    node: &SyntaxNode,
-    out: &mut Vec<Diagnostic>,
-) {
-    let platform = sema.platform(file);
+fn compact_source_member_checks(view: &View<'_>, node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let (db, sema, file) = (view.db, &view.sema, view.file);
     let Some(cu) = ast::CompilationUnit::cast(node.clone()) else {
         return;
     };
@@ -9125,7 +9177,7 @@ fn compact_source_member_checks(
     let Some(range) = anchor else {
         return;
     };
-    missing_implementation(db, platform, class, data.name.as_str(), range, out);
+    missing_implementation(view, class, node, data.name.as_str(), range, out);
 }
 
 /// 节点是接口 / 注解类型类体的直接成员时，返回宿主声明的种类（INTERFACE_DECL /
