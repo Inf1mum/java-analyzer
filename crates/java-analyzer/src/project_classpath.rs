@@ -241,6 +241,7 @@ mod tests {
         let lib = touch(&dir, "lib.jar");
         let junit = touch(&dir, "junit.jar");
         let graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module(
                     &dir,

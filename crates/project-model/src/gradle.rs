@@ -3093,6 +3093,7 @@ fi
         ]);
         let import = convert(serde_json::from_value(json).unwrap());
         let graph = base_db::ProjectGraph {
+            rules: Default::default(),
             modules: import.modules,
             libraries: import.libraries,
             jdk: None,

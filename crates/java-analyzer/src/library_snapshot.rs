@@ -311,6 +311,7 @@ mod tests {
 
     fn graph() -> ProjectGraph {
         ProjectGraph {
+            rules: Default::default(),
             modules: vec![module("app", "/w/app"), module("core", "/w/core")],
             libraries: Vec::new(),
             jdk: None,

@@ -640,7 +640,8 @@ fn read(stdout: &mut BufReader<ChildStdout>) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-/// The lines of `check` are the diagnostics that the language server sends for the same project.
+/// The lines of `check` are the diagnostics that the language server sends for the same project, also after
+/// its `[rules]` changed.
 #[test]
 fn the_language_server_reports_the_same() {
     let dir = Dir::new(MIXED);
@@ -655,7 +656,17 @@ fn the_language_server_reports_the_same() {
     let mut stdout = BufReader::new(server.stdout.take().unwrap());
     let (messages, received) = mpsc::channel();
     std::thread::spawn(move || while messages.send(read(&mut stdout)).is_ok() {});
-    let root = lsp_types::Url::from_file_path(dir.path("")).unwrap();
+    // The temporary directory of macOS is behind a link. The server watches the real one there, and would
+    // load a file in a new source directory from both paths
+    let uri = |path: &Path| {
+        let real = if cfg!(windows) {
+            path.to_path_buf()
+        } else {
+            path.canonicalize().unwrap()
+        };
+        lsp_types::Url::from_file_path(real).unwrap()
+    };
+    let root = uri(&dir.path(""));
     send(
         &mut stdin,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -668,25 +679,30 @@ fn the_language_server_reports_the_same() {
             },
         }}),
     );
-    let mut lines = loop {
+    let mut warnings = Vec::new();
+    let mut reported = |stdin: &mut ChildStdin, expected: &[&str], warning: &str| loop {
         let message = received.recv_timeout(Duration::from_secs(120));
         let message = message.expect("the server reports the errors");
         if message["id"] == 1 && message.get("method").is_none() {
             send(
-                &mut stdin,
+                stdin,
                 json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
             );
         } else if message.get("method").is_some() && message.get("id").is_some() {
             send(
-                &mut stdin,
+                stdin,
                 json!({"jsonrpc": "2.0", "id": message["id"], "result": null}),
             );
         }
-        // The project has been imported
-        if message["method"] == "workspace/diagnostic/refresh" {
+        if message["method"] == "window/showMessage" {
+            warnings.push(message["params"]["message"].as_str().unwrap().to_owned());
+        }
+        // The project has been imported, or changed before the answer ("content modified")
+        let again = message["id"] == 2 && message["error"]["code"] == -32801;
+        if again || message["method"] == "workspace/diagnostic/refresh" {
             let params = json!({"previousResultIds": []});
             send(
-                &mut stdin,
+                stdin,
                 json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/diagnostic", "params": params}),
             );
         }
@@ -717,18 +733,93 @@ fn the_language_server_reports_the_same() {
                 ));
             }
         }
-        if !lines.is_empty() {
-            break lines;
+        lines.sort();
+        let warned = || warnings.iter().any(|text| text.contains(warning));
+        if lines == expected && (warning.is_empty() || warned()) {
+            break;
         }
     };
+    let config = dir.path("java-analyzer.toml");
+    let config_uri = uri(&config);
+    for (rules, code, warning) in [
+        ("", 1, ""),
+        ("self-assignment = \"error\"\nunused-assignment = \"off\"\nunused-import = \"warning\"\n", 1, ""),
+        ("unused-assignment = \"error\"\nunused-asignment = \"error\"\n", 2, "unknown code `unused-asignment`"),
+        ("unresolved-type = \"off\"\n", 2, "`unresolved-type` in [rules] is always an error"),
+    ] {
+        write(&config, format!("{}[rules]\n{rules}", MIXED[0].1));
+        let (exit, out, err) = dir.check(&["."]);
+        assert_eq!(exit, code, "{err}");
+        assert!(err.contains(warning), "{err}");
+        let mut printed: Vec<&str> = out.lines().collect();
+        printed.sort();
+        // The first import reads the file by itself
+        if !rules.is_empty() {
+            send(
+                &mut stdin,
+                json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {
+                    "changes": [{"uri": config_uri, "type": 2}],
+                }}),
+            );
+        }
+        reported(&mut stdin, &printed, warning);
+    }
+
+    // A source directory that is made after the import follows the rules at once
+    let tests = MIXED[0]
+        .1
+        .replace("[\"src\"]", "[\"src\"]\ntest_sources = [\"test\"]");
+    let rules = "[rules]\nself-assignment = \"error\"\nunused-assignment = \"off\"\n";
+    write(&config, tests + rules);
+    let test = dir.path("test/Test.java");
+    for (path, kind) in [(&config, 2), (&test, 1)] {
+        if path == &test {
+            write(
+                path,
+                "class Test {\n    void run(int x) {\n        x = x;\n    }\n}\n",
+            );
+        }
+        let out = dir.check(&["."]).1;
+        assert_eq!(
+            out.contains("test/Test.java:3:9: error[self-assignment]"),
+            kind == 1,
+            "{out}"
+        );
+        let mut printed: Vec<&str> = out.lines().collect();
+        printed.sort();
+        let uri = uri(path);
+        send(
+            &mut stdin,
+            json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {
+                "changes": [{"uri": uri, "type": kind}],
+            }}),
+        );
+        if kind == 1 {
+            let text = fs::read_to_string(path).unwrap();
+            let document = json!({"uri": uri, "languageId": "java", "version": 1, "text": text});
+            for (id, method, params) in [
+                (
+                    None,
+                    "textDocument/didOpen",
+                    json!({"textDocument": document}),
+                ),
+                (
+                    Some(2),
+                    "workspace/diagnostic",
+                    json!({"previousResultIds": []}),
+                ),
+            ] {
+                let mut message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+                if let Some(id) = id {
+                    message["id"] = json!(id);
+                }
+                send(&mut stdin, message);
+            }
+        }
+        reported(&mut stdin, &printed, "");
+    }
     let _ = server.kill();
     let _ = server.wait();
-    let (code, out, err) = dir.check(&["."]);
-    assert_eq!((code, err.as_str()), (1, ""));
-    let mut printed: Vec<&str> = out.lines().collect();
-    printed.sort();
-    lines.sort();
-    assert_eq!(printed, lines);
 }
 
 /// A path selects what is reported, the project around it is what is imported.
@@ -1496,4 +1587,448 @@ fn the_project_is_searched_up_to_the_repository() {
     let (code, out, _) = dir.check(&["nested"]);
     assert_eq!(code, 1);
     assert!(out.starts_with("nested/B.java:2:"), "{out}");
+}
+
+/// The severities that `[rules]` sets, and the entries that have no effect.
+#[test]
+fn rules_set_the_severity() {
+    let java = r#"package a;
+
+import java.lang.Override;
+
+class A {
+    Missing missing;
+    void run(int x) {
+        x = x;
+    }
+    @SuppressWarnings("all")
+    void annotated(int x) {
+        x = x;
+    }
+    void commented(int x) {
+        //noinspection all
+        x = x;
+    }
+}
+"#;
+    let module = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+    let dir = Dir::new(&[
+        ("src/a/A.java", java),
+        ("src/a/B.java", "package a;\n\nclass B {\n    int x\n}\n"),
+    ]);
+    let check = |rules: &str| {
+        write(&dir.path("java-analyzer.toml"), format!("{module}{rules}"));
+        let (code, out, err) = dir.check(&["."]);
+        let lines = out.lines().map(|line| {
+            let (place, rest) = line.split_once(": ").unwrap();
+            let line = place.split(':').nth(1).unwrap();
+            format!("{line} {}", rest.split_once(' ').unwrap().0)
+        });
+        (code, lines.collect::<Vec<_>>(), err)
+    };
+    let (import, hint) = ("3 warning[unused-import]", "3 error[unused-import]");
+    let (missing, syntax) = ("6 error[unresolved-type]", "4 error[syntax-error]");
+    let (own, store) = ("8 warning[self-assignment]", "8 warning[unused-assignment]");
+    let raised = "8 error[self-assignment]";
+    let all: &[&str] = &[missing, own, store, syntax];
+    let cases: [(&str, i32, &[&str], &str); 11] = [
+        ("", 1, all, ""),
+        ("[rules]\n", 1, all, ""),
+        // `@SuppressWarnings` and `//noinspection` still excuse a place
+        (
+            "self-assignment = 'error'",
+            1,
+            &[missing, raised, store, syntax],
+            "",
+        ),
+        ("self-assignment = 'off'", 1, &[missing, store, syntax], ""),
+        ("self-assignment = 'warning'", 1, all, ""),
+        // Hints are printed once they are raised
+        (
+            "unused-import = 'warning'",
+            1,
+            &[import, missing, own, store, syntax],
+            "",
+        ),
+        (
+            "unused-import = 'error'",
+            1,
+            &[hint, missing, own, store, syntax],
+            "",
+        ),
+        // The other entries still apply
+        (
+            "self-asignment = 'error'\nunused-assignment = 'off'",
+            2,
+            &[missing, own, syntax],
+            "unknown code `self-asignment` in [rules]",
+        ),
+        (
+            "unresolved-type = 'off'\nsyntax-error = 'warning'\nunused-assignment = 'off'",
+            2,
+            &[missing, own, syntax],
+            "`unresolved-type` in [rules] is always an error and cannot be changed",
+        ),
+        (
+            "self-assignment = 'warn'\nunused-assignment = 'off'",
+            2,
+            &[missing, own, syntax],
+            "unknown value `warn` for `self-assignment` in [rules], expected error, warning or off",
+        ),
+        (
+            "self-assignment = false",
+            2,
+            all,
+            "unknown value `false` for `self-assignment` in [rules]",
+        ),
+    ];
+    for (rules, code, lines, problem) in cases {
+        let header = if rules.contains('=') { "[rules]\n" } else { "" };
+        let (actual, printed, err) = check(&format!("{header}{rules}"));
+        assert_eq!(
+            (actual, printed.as_slice()),
+            (
+                code,
+                lines
+                    .iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            ),
+            "{rules}: {err}"
+        );
+        assert!(err.contains(problem), "{rules}: {err}");
+        assert_eq!(err.is_empty(), problem.is_empty(), "{rules}: {err}");
+        assert_eq!(
+            err.contains("java-analyzer.toml: "),
+            !problem.is_empty(),
+            "{err}"
+        );
+        if rules.contains("syntax-error") {
+            assert!(
+                err.contains("`syntax-error` in [rules] is always an error"),
+                "{err}"
+            );
+        }
+    }
+
+    // Not a table: the rest of the file still applies
+    for rules in ["[[rules]]\nself-assignment = 'error'\n", "rules = false\n"] {
+        write(&dir.path("java-analyzer.toml"), format!("{rules}{module}"));
+        let (code, out, err) = dir.check(&["."]);
+        assert_eq!((code, out.lines().count()), (2, all.len()), "{err}");
+        assert!(err.contains("rules has to be a table"), "{err}");
+    }
+
+    // Both ways to compute the diagnostics follow the rules
+    check("[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n");
+    let mut stats = dir.command();
+    stats
+        .args(["analysis-stats", "."])
+        .env("JA_DIAG_VERIFY", "1");
+    let out = String::from_utf8(stats.output().unwrap().stdout).unwrap();
+    assert!(out.contains("Diagnostics check: 0 files differ"), "{out}");
+
+    // Only warnings are left: a rule that is an error fails the check
+    fs::remove_file(dir.path("src/a/B.java")).unwrap();
+    write(
+        &dir.path("src/a/A.java"),
+        java.replace("    Missing missing;\n", ""),
+    );
+    assert_eq!(check("").0, 0);
+    assert_eq!(check("[rules]\nself-assignment = 'error'\n").0, 1);
+    assert_eq!(check("[rules]\nself-asignment = 'error'\n").0, 2);
+}
+
+/// Each project has its own `[rules]`, for all of its modules.
+#[test]
+fn projects_follow_their_own_rules() {
+    let java = |package: &str| {
+        format!("package {package};\n\nclass A {{\n    void run(int x) {{\n        x = x;\n    }}\n}}\n")
+    };
+    let modules =
+        "<packaging>pom</packaging><modules><module>app</module><module>lib</module></modules>";
+    let dir = Dir::new(&[
+        ("one/pom.xml", &pom("one", modules)),
+        ("one/app/pom.xml", &pom("app", "")),
+        ("one/app/src/main/java/app/A.java", &java("app")),
+        ("one/lib/pom.xml", &pom("lib", "")),
+        ("one/lib/src/main/java/lib/A.java", &java("lib")),
+        // The file of a module is not read
+        (
+            "one/lib/java-analyzer.toml",
+            "[rules]\nself-assignment = 'off'\nmodule-typo = 'off'\n",
+        ),
+        ("two/pom.xml", &pom("two", "")),
+        ("two/src/main/java/two/A.java", &java("two")),
+    ]);
+    write(
+        &dir.path("one/java-analyzer.toml"),
+        "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n",
+    );
+    write(
+        &dir.path("two/java-analyzer.toml"),
+        "[rules]\nself-assignment = 'off'\ntypo = 'off'\n",
+    );
+    let check = |args: &[&str]| {
+        let (code, out, err) = dir.check(args);
+        let lines = out.lines().map(|line| {
+            let (file, rest) = line.split_once(':').unwrap();
+            format!(
+                "{} {}",
+                file.split('/').rev().nth(1).unwrap(),
+                rest.split(' ').nth(1).unwrap()
+            )
+        });
+        (code, lines.collect::<Vec<_>>(), err)
+    };
+    let (app, lib) = ("app error[self-assignment]", "lib error[self-assignment]");
+    let two = "two warning[unused-assignment]";
+    for (args, code, lines) in [
+        (&["one"][..], 1, &[app, lib][..]),
+        (&["two"], 2, &[two]),
+        (&["one", "two"], 2, &[app, lib, two]),
+        (&["."], 2, &[app, lib, two]),
+        (&["one/lib/src/main/java/lib/A.java"], 1, &[lib]),
+        (&["two/src/main/java/two/A.java"], 2, &[two]),
+    ] {
+        let (actual, printed, err) = check(args);
+        assert_eq!(
+            (
+                actual,
+                printed
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            ),
+            (code, lines),
+            "{args:?}: {err}"
+        );
+        assert_eq!(
+            err.matches("`typo`").count(),
+            usize::from(code == 2),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("module-typo"), "{err}");
+    }
+}
+
+/// A module that is also found as a project of its own follows the project that lists it.
+#[test]
+fn modules_follow_the_project_that_lists_them() {
+    let java = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
+    let list = |modules: &str| format!("<packaging>pom</packaging>{modules}");
+    let flat = "<modules><module>../lib</module></modules>";
+    let nested = "<modules><module>inner</module></modules>";
+    let profile = "<profiles><profile><id>p</id><activation><jdk>1.8</jdk></activation><modules><module>lib</module></modules></profile></profiles>";
+    for (parent, body) in [("parent/", flat), ("", profile)] {
+        let dir = Dir::new(&[
+            ("lib/pom.xml", &pom("lib", &list(nested))),
+            ("lib/inner/pom.xml", &pom("inner", "")),
+            ("lib/inner/src/main/java/A.java", java),
+            // The file of a module is not read
+            (
+                "lib/java-analyzer.toml",
+                "[rules]\nself-assignment = 'off'\ntypo = 'off'\n",
+            ),
+        ]);
+        write(
+            &dir.path(&format!("{parent}pom.xml")),
+            pom("parent", &list(body)),
+        );
+        write(
+            &dir.path(&format!("{parent}java-analyzer.toml")),
+            "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n",
+        );
+        let (code, out, err) = dir.check(&["."]);
+        assert_eq!((code, err.as_str()), (1, ""), "{out}");
+        assert!(
+            out.starts_with("lib/inner/src/main/java/A.java:3:9: error[self-assignment]"),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
+}
+
+/// Only the modules that the outer project imports too follow it.
+#[test]
+fn modules_that_only_the_inner_project_imports_follow_it() {
+    let java = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
+    let list = |modules: &str| format!("<packaging>pom</packaging>{modules}");
+    let profile = "<profiles><profile><id>testing</id><modules><module>app</module></modules></profile></profiles>";
+    let dir = Dir::new(&[
+        (
+            "parent/pom.xml",
+            &pom(
+                "parent",
+                &list("<modules><module>core</module><module>../lib</module></modules>"),
+            ),
+        ),
+        ("parent/core/pom.xml", &pom("core", "")),
+        ("parent/core/src/main/java/A.java", java),
+        ("lib/pom.xml", &pom("lib", &list(profile))),
+        ("lib/.mvn/maven.config", "-Ptesting\n"),
+        ("lib/app/pom.xml", &pom("app", "")),
+        ("lib/app/src/main/java/A.java", java),
+        (
+            "lib/java-analyzer.toml",
+            "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\nraw-typ = 'error'\n",
+        ),
+    ]);
+    for args in [&["."][..], &["parent", "lib/app"], &["lib/app", "parent"]] {
+        let (code, out, err) = dir.check(args);
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(err.contains("unknown code `raw-typ`"), "{args:?}: {err}");
+        let lines: Vec<&str> = out
+            .lines()
+            .map(|line| line.split_once(']').unwrap().0)
+            .collect();
+        let expected = [
+            "lib/app/src/main/java/A.java:3:9: error[self-assignment",
+            "parent/core/src/main/java/A.java:3:9: warning[self-assignment",
+            "parent/core/src/main/java/A.java:3:13: warning[unused-assignment",
+        ];
+        assert_eq!(lines, expected, "{args:?}");
+    }
+}
+
+/// The result of checking both, which does not depend on the order.
+fn in_any_order(dir: &Dir, one: &str, two: &str) -> (i32, String, String) {
+    let result = dir.check(&[one, two]);
+    let order = |text: &str| {
+        let text = text.replace("a/../", "").replace("b/../", "");
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let other = dir.check(&[two, one]);
+    assert_eq!(
+        (result.0, order(&result.1), order(&result.2)),
+        (other.0, order(&other.1), order(&other.2))
+    );
+    result
+}
+
+const SELF_ASSIGNMENT: &str = "class A {\n    void run(int x) {\n        x = x;\n    }\n}\n";
+const STRICT: &str = "[rules]\nself-assignment = 'error'\nunused-assignment = 'off'\n";
+
+/// Files that several projects compile have the highest severity that one of them gives.
+#[test]
+fn shared_sources_follow_the_strictest_project() {
+    let shared = "[[module]]\nname = 'app'\nsources = ['../common', 'src']\n";
+    let dir = Dir::new(&[
+        ("a/java-analyzer.toml", shared),
+        ("b/java-analyzer.toml", &format!("{shared}{STRICT}")),
+        ("common/A.java", SELF_ASSIGNMENT),
+        ("a/src/Own.java", &SELF_ASSIGNMENT.replace('A', "Own")),
+    ]);
+    let (code, out, err) = in_any_order(&dir, "a", "b");
+    assert_eq!((code, err.as_str()), (1, ""), "{out}");
+    assert!(
+        out.contains("common/A.java:3:9: error[self-assignment]"),
+        "{out}"
+    );
+    // Not off in the other project
+    assert!(
+        out.contains("common/A.java:3:13: warning[unused-assignment]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a/src/Own.java:3:9: warning[self-assignment]"),
+        "{out}"
+    );
+}
+
+/// The file of each project is checked, also when they have the same module.
+#[test]
+fn projects_with_the_same_module_are_all_checked() {
+    let dir = Dir::new(&[("common/A.java", SELF_ASSIGNMENT)]);
+    let root = dir.path("common").display().to_string().replace('\\', "/");
+    let module = format!("[[module]]\nname = 'app'\nroot = '{root}'\nsources = ['.']\n");
+    write(&dir.path("a/java-analyzer.toml"), &module);
+    write(
+        &dir.path("b/java-analyzer.toml"),
+        format!("{module}{STRICT}mispelled = 'error'\n"),
+    );
+    let (code, out, err) = in_any_order(&dir, "a", "b");
+    assert_eq!(code, 2, "{out}");
+    assert!(err.contains("unknown code `mispelled`"), "{err}");
+    assert!(
+        out.contains("common/A.java:3:9: error[self-assignment]"),
+        "{out}"
+    );
+}
+
+/// A module in the directory of another project, with other sources or with some of the same.
+#[test]
+fn borrowed_directories_follow_their_own_project() {
+    for source in ["generated", "src/main/java"] {
+        let borrowed =
+            format!("[[module]]\nname = 'user'\nroot = '../home'\nsources = ['{source}']\n");
+        let dir = Dir::new(&[
+            ("home/pom.xml", &pom("home", "")),
+            (
+                "home/java-analyzer.toml",
+                "[rules]\nself-assignment = 'error'\nraw-typ = 'error'\n",
+            ),
+            ("home/src/main/java/A.java", SELF_ASSIGNMENT),
+            ("home/src/test/java/Test.java", "class Test {\n}\n"),
+            ("home/generated/G.java", "class G {\n}\n"),
+            (
+                "user/java-analyzer.toml",
+                &format!("{borrowed}[rules]\nmispelled = 'off'\n"),
+            ),
+        ]);
+        let (code, out, err) = in_any_order(&dir, "home", "user");
+        assert_eq!(code, 2, "{source}: {out}");
+        assert!(err.contains("unknown code `raw-typ`"), "{source}: {err}");
+        assert!(err.contains("unknown code `mispelled`"), "{source}: {err}");
+        assert!(
+            out.contains("home/src/main/java/A.java:3:9: error[self-assignment]"),
+            "{source}: {out}"
+        );
+    }
+}
+
+/// A file with just `[rules]` in the root does not end the search for the projects below it that its POM does
+/// not list. With other settings it does.
+#[test]
+fn rules_do_not_hide_separate_projects() {
+    let dir = Dir::new(&[
+        ("pom.xml", &pom("root", "")),
+        (APP, BROKEN),
+        ("tools/pom.xml", &pom("tools", "")),
+        (
+            "tools/src/main/java/tools/Tool.java",
+            "package tools;\n\nclass Tool {\n    Gone gone;\n}\n",
+        ),
+    ]);
+    let rules = "[rules]\nself-assignment = 'error'\n";
+    for (config, both) in [
+        (None, true),
+        (Some(rules.to_owned()), true),
+        (
+            Some(format!("[maven]\nlocal_repository = '../m2'\n{rules}")),
+            false,
+        ),
+    ] {
+        if let Some(config) = &config {
+            write(&dir.path("java-analyzer.toml"), config);
+        }
+        for args in [&["."][..], &["tools/src/main/java/tools/Tool.java"]] {
+            let (code, out, err) = dir.check(args);
+            assert_eq!(
+                out.contains("Tool.java:4:5: error"),
+                both || args != ["."],
+                "{config:?}: {out}{err}"
+            );
+            assert_eq!(
+                out.contains(APP_ERROR),
+                args == ["."],
+                "{config:?}: {out}{err}"
+            );
+            assert_eq!(code, 1, "{config:?}: {err}");
+        }
+    }
 }

@@ -179,6 +179,11 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
         report(&describe(problem, &project.graph));
     }
     let mut code = if problems.iter().any(concerns) { 2 } else { 0 };
+    let modules = wanted.iter().flatten();
+    for problem in ide::rule_problems(&project.graph, modules) {
+        report(&problem);
+        code = 2;
+    }
     for (target, _) in targets.iter().zip(&found).filter(|(_, found)| !**found) {
         if target.is_project() {
             // 多半是目录写错了

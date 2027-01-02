@@ -12,6 +12,7 @@ mod sources;
 mod xml;
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -20,7 +21,7 @@ use std::{
 
 use base_db::{
     ClassPaths, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData,
-    PlatformPlan, ProjectGraph, Scope, SourceRoot, SourceRootKind,
+    PlatformPlan, ProjectGraph, Rules, Scope, SourceRoot, SourceRootKind,
 };
 use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
 use rayon::prelude::*;
@@ -83,6 +84,10 @@ pub fn gradle_reload(root: &Path) -> Result<(), String> {
 /// preview = false
 /// # 依赖的其他模块（按名字）；不写时能看到所有其他模块
 /// dependencies = ["core"]
+///
+/// # Severity of diagnostics by code: error, warning or off
+/// [rules]
+/// raw-type = "off"
 /// ```
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(default)]
@@ -91,6 +96,8 @@ pub struct ManualConfig {
     pub maven: Option<MavenSetup>,
     /// Kept as a TOML value so an invalid optional assumption does not discard the import config.
     pub spring: Option<toml::Value>,
+    /// A TOML value for the same reason
+    pub rules: Option<toml::Value>,
     #[serde(rename = "module")]
     pub modules: Vec<ManualModule>,
 }
@@ -112,6 +119,19 @@ impl ManualConfig {
         profiles.sort();
         profiles.dedup();
         Some(profiles)
+    }
+
+    fn rules(&self, root: &Path) -> Rules {
+        let text = |value: &toml::Value| value.as_str().map_or(value.to_string(), str::to_owned);
+        let table = self.rules.as_ref().and_then(toml::Value::as_table);
+        let levels = table.into_iter().flatten();
+        Rules {
+            config: root.join(CONFIG_FILE_NAME),
+            levels: levels
+                .map(|(code, level)| (code.clone(), text(level)))
+                .collect(),
+            malformed: self.rules.is_some() && table.is_none(),
+        }
     }
 }
 
@@ -721,6 +741,17 @@ fn expand_classpath_entry(base: &Path, entry: &str) -> Vec<PathBuf> {
     }
 }
 
+/// `dir` has a configuration of its own. A file with just `[rules]` is none: it says nothing about the
+/// import, so the projects that are found stay the same.
+fn has_import_config(dir: &Path) -> bool {
+    let path = dir.join(CONFIG_FILE_NAME);
+    let only_rules = |text: String| {
+        let config = text.parse::<toml::Table>();
+        config.is_ok_and(|config| config.len() == 1 && config.contains_key("rules"))
+    };
+    path.is_file() && !std::fs::read_to_string(&path).is_ok_and(only_rules)
+}
+
 fn read_manual_config(root: &Path, messages: &mut Vec<String>) -> ManualConfig {
     let path = root.join(CONFIG_FILE_NAME);
     let Ok(content) = std::fs::read_to_string(&path) else {
@@ -955,6 +986,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
         });
     }
     ProjectGraph {
+        rules: Default::default(),
         modules: vec![ModuleData {
             name: root
                 .file_name()
@@ -1159,6 +1191,7 @@ fn load_root(
                 toolchain_jdk = import.toolchain_jdk;
                 versions = import.versions;
                 let graph = ProjectGraph {
+                    rules: Default::default(),
                     modules: import.modules,
                     libraries: import.libraries,
                     jdk: None,
@@ -1183,6 +1216,7 @@ fn load_root(
                 coordinates = import.coordinates;
                 task_roots = import.task_roots;
                 let graph = ProjectGraph {
+                    rules: Default::default(),
                     modules: import.modules,
                     libraries: import.libraries,
                     jdk: None,
@@ -1287,7 +1321,7 @@ const SCAN_DEPTH: usize = 4;
 fn discover_build_roots(dir: &Path, depth: usize, excluded: &[PathBuf], roots: &mut Vec<PathBuf>) {
     if is_project_dir(dir) {
         roots.push(dir.to_path_buf());
-        if !dir.join(CONFIG_FILE_NAME).is_file() && !gradle::is_gradle_root(dir) {
+        if !has_import_config(dir) && !gradle::is_gradle_root(dir) {
             let reactor = maven::reactor_module_dirs(dir);
             for sub in subdirs_to_scan(dir, excluded) {
                 discover_beside_reactor(&sub, SCAN_DEPTH - 1, &reactor, excluded, roots);
@@ -1322,7 +1356,7 @@ fn discover_beside_reactor(
     if reactor.contains(&canonical) || gradle::is_gradle_root(dir) {
         return;
     }
-    if dir.join(CONFIG_FILE_NAME).is_file() || dir.join("pom.xml").is_file() {
+    if has_import_config(dir) || dir.join("pom.xml").is_file() {
         roots.push(dir.to_path_buf());
         return;
     }
@@ -1371,9 +1405,11 @@ fn excluded_dirs(roots: &[PathBuf], excluded: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 目录自己是一个工程（手动配置、Gradle、Maven）。
 pub fn is_project_dir(dir: &Path) -> bool {
-    dir.join(CONFIG_FILE_NAME).is_file()
-        || dir.join("pom.xml").is_file()
-        || gradle::is_gradle_root(dir)
+    has_build_file(dir) || has_import_config(dir)
+}
+
+fn has_build_file(dir: &Path) -> bool {
+    dir.join("pom.xml").is_file() || gradle::is_gradle_root(dir)
 }
 
 /// 一个路径（文件或目录）可能属于哪些构建。
@@ -1391,16 +1427,26 @@ pub struct PathBuilds {
 pub fn builds_around(paths: &[PathBuf], current_dir: &Path) -> Vec<PathBuilds> {
     let limits = [current_dir.to_path_buf(), real_path(current_dir)];
     let mut aggregators = FxHashMap::default();
-    let around = |path: &PathBuf| path_builds(path, &limits, &mut aggregators);
+    let configured = RefCell::new(FxHashMap::default());
+    let has_import_config = |dir: &Path| -> bool {
+        let mut configured = configured.borrow_mut();
+        *configured
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| has_import_config(dir))
+    };
+    let around = |path: &PathBuf| path_builds(path, &limits, &mut aggregators, &has_import_config);
     paths.iter().map(around).collect()
 }
 
-/// `aggregators`：见 [`maven::aggregators_in`]，几个路径共用。
+/// `aggregators`：见 [`maven::aggregators_in`]，几个路径共用。`has_import_config` 也是，配置文件只读一次。
 fn path_builds(
     path: &Path,
     limits: &[PathBuf],
     aggregators: &mut FxHashMap<PathBuf, Vec<(PathBuf, Vec<PathBuf>)>>,
+    has_import_config: &dyn Fn(&Path) -> bool,
 ) -> PathBuilds {
+    let is_project_dir = |dir: &Path| has_build_file(dir) || has_import_config(dir);
+    let is_fixture = |dir: &Path| is_fixture(dir, &is_project_dir);
     let mut dirs = Vec::new();
     for dir in path.ancestors().skip(usize::from(!path.is_dir())) {
         dirs.push(dir);
@@ -1439,7 +1485,7 @@ fn path_builds(
     }
     // Gradle 自己往上找 settings 文件，没有 settings 的目录是那个构建的一部分；buildSrc 总是单独的构建
     let is_part = |dir: &Path| {
-        let is_configured = has_pom(dir) || dir.join(CONFIG_FILE_NAME).is_file();
+        let is_configured = has_pom(dir) || has_import_config(dir);
         let mut above = above.iter();
         !is_configured
             && !dir.ends_with("buildSrc")
@@ -1488,7 +1534,7 @@ fn path_builds(
 }
 
 /// 工程的源码目录里的构建是测试夹具、模板之类，同 [`discover_beside_reactor`]；`src` 本身也可以是放模块的目录。
-fn is_fixture(dir: &Path) -> bool {
+fn is_fixture(dir: &Path, is_project_dir: &dyn Fn(&Path) -> bool) -> bool {
     let source_sets = ["src/main", "src/test", "src/it"];
     dir.ancestors().any(|set| {
         let project = set.parent().and_then(Path::parent);
@@ -2206,8 +2252,10 @@ fn load_and_merge(
     let mut modules = FxHashSet::default();
     let mut maven_roots = Vec::new();
     let mut setups = Vec::new();
+    let mut rules = Vec::new();
     for root in roots {
         let setup = RootSetup::read(root, options);
+        rules.push(Arc::new(setup.config.rules(root)));
         let mut maven_root = setup.maven_root(root, options, windows);
         if let Some(maven_root) = maven_root.as_mut().filter(|_| roots.len() > 1) {
             maven_root.use_cli &= !is_imported(root, maven_root, &mut modules);
@@ -2331,9 +2379,49 @@ fn load_and_merge(
             }
         }
     }
+    merged.graph.rules = rule_dirs(&imports, &rules);
     merged.build_files.sort();
     merged.build_files.dedup();
     (merged, imports)
+}
+
+/// The `[rules]` that the files in each directory follow: those of all projects that import the directory,
+/// without the projects that are only a part of another one.
+fn rule_dirs(imports: &[RootImport], rules: &[Arc<Rules>]) -> BTreeMap<PathBuf, Vec<Arc<Rules>>> {
+    let is_empty = |rules: &Arc<Rules>| rules.levels.is_empty() && !rules.malformed;
+    if rules.iter().all(is_empty) {
+        return BTreeMap::new();
+    }
+    let real = |import: &RootImport| import.dirs.iter().map(|dir| real_path(dir)).collect();
+    let dirs: Vec<FxHashSet<PathBuf>> = imports.iter().map(real).collect();
+    let mut importers: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (import, dirs) in dirs.iter().enumerate() {
+        for dir in dirs {
+            importers.entry(dir).or_default().push(import);
+        }
+    }
+    // A module of another project that was also found by itself. With the other one alone its file is not read
+    let is_part = |inner: usize| {
+        let outer = importers.get(real_path(&imports[inner].project.root).as_path());
+        outer.into_iter().flatten().any(|outer| {
+            dirs[inner].len() < dirs[*outer].len() && dirs[inner].is_subset(&dirs[*outer])
+        })
+    };
+    let parts: Vec<bool> = (0..imports.len()).map(is_part).collect();
+    let mut found = BTreeMap::new();
+    for (dir, importers) in &importers {
+        let own = importers.iter().filter(|import| !parts[**import]);
+        let own: Vec<Arc<Rules>> = own.map(|import| rules[*import].clone()).collect();
+        found.insert(dir.to_path_buf(), own);
+    }
+    for dir in imports.iter().flat_map(|import| &import.dirs) {
+        if !found.contains_key(dir) {
+            // Gone when the directory changes during the import
+            let own = found.get(&real_path(dir)).cloned();
+            found.insert(dir.clone(), own.unwrap_or_default());
+        }
+    }
+    found
 }
 
 /// 前面的根已经导入了 `root` 这个 Maven 工程的所有模块，不用再为它运行 Maven：合并时重复的模块只留
@@ -3116,6 +3204,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The time does not grow with the square or cube of the number of projects.
+    #[test]
+    fn rules_of_many_projects_are_found_fast() {
+        let count = 3000;
+        let import = |i: usize| {
+            let root = PathBuf::from(format!("/nonexistent/{i}"));
+            RootImport {
+                jdk: None,
+                requested_jdk: None,
+                api_release: None,
+                modules: i..i + 1,
+                project: ImportedProject {
+                    root: root.clone(),
+                    ..ImportedProject::default()
+                },
+                source_roots: Vec::new(),
+                dirs: vec![root.join("src"), root],
+                coordinates: Vec::new(),
+                pom_modules: Vec::new(),
+                unresolved: Vec::new(),
+                libraries: Vec::new(),
+            }
+        };
+        let imports: Vec<RootImport> = (0..count).map(import).collect();
+        let none = Arc::new(Rules::default());
+        let mut rules = vec![none; count];
+        rules[0] = Arc::new(Rules {
+            malformed: true,
+            ..Rules::default()
+        });
+        let start = std::time::Instant::now();
+        let found = rule_dirs(&imports, &rules);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(found.len(), 2 * count);
+        assert!(found[Path::new("/nonexistent/0/src")][0].malformed);
+    }
+
     /// 一组里的几个根导入同一个模块时，合并只留第一份：能用的 JDK API 仍按组里最高的 `--release`，
     /// 和根的顺序无关。用不到的库在平台上只占位，按路径找不到；根导入了、没有模块用的库在它的平台上。
     #[test]
@@ -3167,6 +3292,7 @@ mod tests {
         };
         let app = import(0, "/app", 21, 21);
         let graph = ProjectGraph {
+            rules: Default::default(),
             jdk: app.jdk.clone(),
             modules: vec![module(0), module(1)],
             libraries: vec![jar("new.jar"), jar("old.jar"), jar("unused.jar")],
@@ -3547,6 +3673,7 @@ active_profiles = \"dev\"",
             source_sets: Vec::new(),
         };
         let graph = |modules| ProjectGraph {
+            rules: Default::default(),
             modules,
             libraries: Vec::new(),
             jdk: None,
@@ -3652,6 +3779,7 @@ active_profiles = \"dev\"",
         };
 
         let mut first = ProjectGraph {
+            rules: Default::default(),
             modules: vec![module(
                 "/a",
                 vec![dep(DependencyTarget::Library(LibraryId(0)))],
@@ -3660,6 +3788,7 @@ active_profiles = \"dev\"",
             jdk: None,
         };
         let second = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module(
                     "/b/core",
@@ -3698,6 +3827,7 @@ active_profiles = \"dev\"",
 
         // 嵌套的根又导入了一次 /b/core：依赖它的模块指向已有的那份，后面的模块编号跟着少一位
         let nested = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module("/b/core", Vec::new()),
                 module(
@@ -3730,6 +3860,7 @@ active_profiles = \"dev\"",
                 ..module("/c", Vec::new())
             };
             ProjectGraph {
+                rules: Default::default(),
                 modules: vec![named("lib"), named("app")],
                 libraries: Vec::new(),
                 jdk: None,
@@ -3767,6 +3898,7 @@ active_profiles = \"dev\"",
             scope: Scope::Compile,
         };
         let mut graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 module("/lib", Vec::new()),
                 module(
@@ -4757,6 +4889,38 @@ active_profiles = \"dev\"",
         assert_eq!(module_deps(&loaded.graph, "app"), ["lib"]);
         assert!(loaded.build_files.contains(&dir.join("b/lib/pom.xml")));
 
+        // Files with just `[rules]` do not change which projects are found
+        let rules = "[rules]\nraw-type = 'off'\n";
+        for place in ["", "b", "b/lib", "worktrees", "b/example/src"] {
+            let config = Path::new(place).join(CONFIG_FILE_NAME);
+            write(config.to_str().unwrap(), rules);
+        }
+        let same = load_projects(std::slice::from_ref(&dir), &options).graph;
+        let levels = |graph: &ProjectGraph, dir: &Path| -> usize {
+            graph
+                .rules_of(dir)
+                .iter()
+                .map(|rules| rules.levels.len())
+                .sum()
+        };
+        let same: Vec<_> = same
+            .modules
+            .iter()
+            .map(|m| (&m.root, levels(&same, &m.root)))
+            .collect();
+        let own = [0, 1, 1, 0, 0];
+        assert_eq!(same, roots.iter().zip(own).collect::<Vec<_>>());
+
+        write(
+            &format!("b/{CONFIG_FILE_NAME}"),
+            &format!("[maven]\n{rules}"),
+        );
+        let loaded = load_project(&dir.join("b"), &options);
+        assert_eq!(loaded.graph.modules.len(), 2);
+        write(CONFIG_FILE_NAME, &format!("[maven]\n{rules}"));
+        assert_eq!(load_project(&dir, &options).kind, ProjectKind::Plain);
+        write(CONFIG_FILE_NAME, "");
+        assert_eq!(load_project(&dir, &options).kind, ProjectKind::Plain);
         write(CONFIG_FILE_NAME, "[maven]\n");
         assert_eq!(load_project(&dir, &options).kind, ProjectKind::Plain);
         write(CONFIG_FILE_NAME, "[[module]]\nname = 'manual'\n");
@@ -4764,6 +4928,31 @@ active_profiles = \"dev\"",
         assert_eq!(manual.kind, ProjectKind::Manual);
         assert_eq!(manual.graph.modules.len(), 1);
         assert_eq!(manual.graph.modules[0].name, "manual");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subproject with its own `[rules]` still belongs to the build above it.
+    #[test]
+    fn gradle_subprojects_with_rules_are_no_builds() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("settings.gradle"), "include 'sub'\n").unwrap();
+        std::fs::write(sub.join("build.gradle"), "").unwrap();
+        let file = sub.join("A.java");
+        std::fs::write(&file, "class A {}").unwrap();
+        for (config, builds) in [
+            ("[rules]\nraw-type = 'off'\n", vec![real_path(&dir)]),
+            (
+                "[jdk]\nhome = '/jdk'\n",
+                vec![real_path(&dir), real_path(&sub)],
+            ),
+        ] {
+            std::fs::write(sub.join(CONFIG_FILE_NAME), config).unwrap();
+            let around = builds_around(std::slice::from_ref(&file), &dir).remove(0);
+            assert_eq!(around.candidates, builds, "{config}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -55,7 +55,7 @@ mod views;
 
 use std::{
     panic::AssertUnwindSafe,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -86,7 +86,8 @@ pub fn format_text(text: &str, options: &FormatOptions) -> Vec<TextEdit> {
     formatting::format(&parse, text, None, options)
 }
 pub use ide_diagnostics::{
-    timing as diagnostics_timing, Diagnostic, DiagnosticCode, DiagnosticsConfig, Severity,
+    rule_problems, timing as diagnostics_timing, Diagnostic, DiagnosticCode, DiagnosticsConfig,
+    Severity,
 };
 pub use salsa::Cancelled;
 
@@ -911,9 +912,22 @@ impl Analysis {
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::whole_file_diagnostics(db, file, config),
+            Some(file) => {
+                let diagnostics = ide_diagnostics::whole_file_diagnostics(db, file, config);
+                Self::apply_rules(db, file.dir(db), diagnostics)
+            }
             None => Vec::new(),
         })
+    }
+
+    fn apply_rules(
+        db: &RootDatabase,
+        dir: &str,
+        mut diagnostics: Vec<Diagnostic>,
+    ) -> Vec<Diagnostic> {
+        let project = base_db::workspace(db).project(db);
+        ide_diagnostics::apply_rules(project.rules_of(Path::new(dir)), &mut diagnostics);
+        diagnostics
     }
 
     pub fn diagnostics(
@@ -922,10 +936,16 @@ impl Analysis {
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::diagnostics(db, file, config),
+            Some(file) => {
+                let diagnostics = ide_diagnostics::diagnostics(db, file, config);
+                Self::apply_rules(db, file.dir(db), diagnostics)
+            }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
-                .map(|r| ide_diagnostics::config_file_diagnostics(db, &r))
+                .map(|r| {
+                    let diagnostics = ide_diagnostics::config_file_diagnostics(db, &r);
+                    Self::apply_rules(db, &r.dir, diagnostics)
+                })
                 .unwrap_or_default(),
         })
     }

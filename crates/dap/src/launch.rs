@@ -1077,6 +1077,7 @@ mod tests {
             source_sets: Vec::new(),
         };
         let graph = |a: Option<&str>, b: Option<&str>| ProjectGraph {
+            rules: Default::default(),
             modules: vec![module("a", a), module("b", b)],
             libraries: Vec::new(),
             jdk: None,
@@ -1130,6 +1131,7 @@ mod tests {
             ]
         };
         let graph = ProjectGraph {
+            rules: Default::default(),
             modules: vec![
                 ModuleData {
                     name: "app".into(),
